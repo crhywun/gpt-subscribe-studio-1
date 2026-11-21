@@ -1,5 +1,7 @@
 import { Alert, Anchor, Button, Group, Loader, Stack, Text, ThemeIcon, Title } from "@mantine/core";
 import { IconCheck, IconX } from "@tabler/icons-react";
+import { useEffect } from "react";
+import { checkoutTelemetryForOrder } from "../card-payment/checkoutTelemetry";
 
 import { formatAmount, type Order } from "../api/client";
 import { FAILED_STATUSES, SUCCESS_STATUSES } from "../api/history";
@@ -14,6 +16,12 @@ interface Props {
 
 export function ResultPanel({ order, protocolOnly = false, onReset }: Props) {
   const success = SUCCESS_STATUSES.includes(order.status);
+  useEffect(() => {
+    if (protocolOnly && order.plan === "plus" && success) {
+      try { checkoutTelemetryForOrder(order.id).fact("result_shown"); }
+      catch { /* Rendering the result does not depend on telemetry. */ }
+    }
+  }, [order.id, order.plan, protocolOnly, success]);
   const failed = FAILED_STATUSES.includes(order.status);
   const amount = formatAmount(order.amount, order.currency);
   const color = success ? "green" : failed ? "red" : "yellow";
@@ -47,12 +55,11 @@ export function ResultPanel({ order, protocolOnly = false, onReset }: Props) {
           {order.subscription.expires_at ? `到期时间 ${order.subscription.expires_at}` : "订阅已经生效。"}
         </Alert>
       )}
-      {!protocolOnly && (order.next_action?.url || order.next_action?.checkout_url || (order.plan === "team" && order.checkout_url && !success && !failed)) && (
+      {!protocolOnly && (order.next_action?.url || order.next_action?.checkout_url || false) && (
         <Alert color="yellow" variant="light" title={order.next_action?.challenge_type === "intent_confirmation_challenge" ? "需要完成 hCaptcha 人机验证" : "支付验证与状态确认"}>
           <Anchor href={order.next_action?.url || order.next_action?.checkout_url || order.checkout_url || "#"} target="_blank" rel="noreferrer">
             {order.next_action?.url ? "打开支付验证页面" : "打开官方结账页完成验证"}
           </Anchor>
-          {order.plan === "team" && <Text size="xs">页面会自动查询 Stripe Hosted 支付结果，请勿重复提交付款。</Text>}
         </Alert>
       )}
       {order.last_error && !success && (

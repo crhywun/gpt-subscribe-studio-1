@@ -122,6 +122,9 @@ class UpstreamAccountAdapter(AccountAdapterBase):
             is_free=bool(result.get("is_free")),
             plus_eligible=bool(result.get("plus_eligible")),
             campaigns=campaigns,
+            default_offer_id=result.get("default_offer_id") or None,
+            offer_ids=[str(item) for item in (result.get("offer_ids") or [])],
+            applied_promo=result.get("applied_promo") or None,
         )
 
     async def register_account(self) -> Dict[str, Any]:

@@ -7,7 +7,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const filename = resolve(root, ".team-tests.cjs");
 const result = await build({
   absWorkingDir: root,
-  entryPoints: ["tests/team-payment.test.tsx"],
+  entryPoints: ["tests/team-hosted.test.tsx"],
   outfile: filename,
   bundle: true,
   packages: "external",

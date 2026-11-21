@@ -10,7 +10,6 @@ from typing import Any, Dict, List, Optional
 from gss_contracts import AdapterCapabilities, PaymentRequest, PaymentResult, PaymentStatus
 from gss_contracts.errors import DomainError, ErrorCode
 from gss_core.billing import address_for
-from gss_core.hosted import TeamHostedClient
 from gss_core.chatgpt import (
     APP_BASE,
     ChatGPTClient,
@@ -86,7 +85,7 @@ class UpstreamPaymentAdapter(PaymentAdapterBase):
         # created for one region but billed to another otherwise looks inconsistent to
         # Stripe and forces an extra verification step.
         billing_country = str((req.billing or {}).get("country") or "").upper()
-        target_country = billing_country if str(req.plan or "").lower() == "team" and billing_country else req.country
+        target_country = billing_country or req.country
         proxy = align_proxy_region(
             req.checkout_proxy
             or req.approve_proxy
@@ -97,13 +96,7 @@ class UpstreamPaymentAdapter(PaymentAdapterBase):
         )
         client = ChatGPTClient.from_raw_session(req.session, proxy=proxy)
         client.timeout = float(self.timeout)
-        client.language = locale_for(target_country)
-        client.timezone = timezone_for(target_country)
-        if str(req.plan or "").lower() == "team" and public_checkout_id(checkout_id).startswith("cs_"):
-            try:
-                return await asyncio.to_thread(self._pay_team, client, req)
-            finally:
-                client.close()
+        client.apply_region_defaults(target_country)
         page_url = req.checkout_url if str(req.checkout_url or "").startswith(APP_BASE) else f"{APP_BASE}/"
         # 支付阶段出口同样已对齐账单国：先刷新 session 再 warmup，
         # 让确认请求的 cookie/凭证与本批次出口同批次。软失败不阻断。
@@ -113,7 +106,7 @@ class UpstreamPaymentAdapter(PaymentAdapterBase):
         if not pk:
             raise DomainError(
                 ErrorCode.PAYMENT_UNKNOWN_STATE,
-                "缺少 Stripe 公钥。若是 Team 长链订单，请打开长链手动支付后查询订阅。",
+                "缺少 Stripe 公钥，请重新创建结账后重试。",
             )
 
         billing = dict(req.billing or address_for(req.country))
@@ -176,10 +169,17 @@ class UpstreamPaymentAdapter(PaymentAdapterBase):
                 if live:
                     return _result_from_intent(live, intent_id, intent_secret)
             if pi_status in {"succeeded", "processing", "requires_action"}:
-                return _result_from_intent(
-                    nested if nested else {"status": pi_status},
-                    intent_id,
-                    intent_secret,
+                return self._after_payment_success(
+                    client,
+                    req,
+                    stripe_custom,
+                    checkout_id,
+                    page_url,
+                    _result_from_intent(
+                        nested if nested else {"status": pi_status},
+                        intent_id,
+                        intent_secret,
+                    ),
                 )
             if intent_secret:
                 if not return_url:
@@ -195,16 +195,30 @@ class UpstreamPaymentAdapter(PaymentAdapterBase):
                     confirmation_token=confirm_token,
                     return_url=return_url,
                 )
-                return _result_from_intent(final, intent_id, intent_secret)
+                return self._after_payment_success(
+                    client,
+                    req,
+                    stripe_custom,
+                    checkout_id,
+                    page_url,
+                    _result_from_intent(final, intent_id, intent_secret),
+                )
         if chatgpt_status in {"succeeded", "success", "complete", "completed"} or state in {
             "succeeded",
             "complete",
             "completed",
         }:
-            return PaymentResult(
-                status=PaymentStatus.SUCCEEDED,
-                provider_ref=intent_id or checkout_id,
-                message="支付成功",
+            return self._after_payment_success(
+                client,
+                req,
+                stripe_custom,
+                checkout_id,
+                page_url,
+                PaymentResult(
+                    status=PaymentStatus.SUCCEEDED,
+                    provider_ref=intent_id or checkout_id,
+                    message="支付成功",
+                ),
             )
         if stripe_custom and (chatgpt_status in {"open", ""} or state in {"requires_approval", "processing", ""}):
             return PaymentResult(
@@ -219,29 +233,18 @@ class UpstreamPaymentAdapter(PaymentAdapterBase):
         )
 
 
-    def _pay_team(self, client: ChatGPTClient, req: PaymentRequest) -> PaymentResult:
-        if not req.publishable_key:
-            raise DomainError(ErrorCode.PAYMENT_UNKNOWN_STATE, "缺少 Stripe 公钥，请打开官方长链")
-        hosted = TeamHostedClient(client)
-        context = req.team_context
-        if not context:
-            raise DomainError(ErrorCode.PAYMENT_UNKNOWN_STATE, "请先初始化 Team Hosted Checkout")
-        confirmed = hosted.confirm(context, req.payment_method_token or "",
-                                   passive_captcha_token=req.passive_captcha_token or "",
-                                   rv_timestamp=req.rv_timestamp or "")
-        result = hosted_payment_result(confirmed, context["session_id"], req.checkout_url)
-        # Solving takes 30-120s, longer than the gateway allows. Hand the challenge
-        # back now and let the order poll endpoint complete it in the background.
-        if result.status is PaymentStatus.REQUIRES_ACTION:
-            pending = self._challenge_payload(confirmed)
-            if pending:
-                import dataclasses
-                result = dataclasses.replace(result, next_action={**(result.next_action or {}), **pending})
-        if result.status is PaymentStatus.PROCESSING:
-            polled = hosted.poll(session_id=context["session_id"], key=context["publishable_key"])
-            result = hosted_payment_result(polled, context["session_id"], req.checkout_url)
+    def _after_payment_success(
+        self,
+        client: ChatGPTClient,
+        req: PaymentRequest,
+        stripe_custom: bool,
+        checkout_id: str,
+        page_url: str,
+        result: PaymentResult,
+    ) -> PaymentResult:
+        if result.status is not PaymentStatus.SUCCEEDED:
+            return result
         return result
-
 
     @staticmethod
     def _challenge_payload(confirmed: dict) -> dict:
@@ -285,36 +288,6 @@ class UpstreamPaymentAdapter(PaymentAdapterBase):
             return _result_from_intent(verified, intent_id, client_secret)
         return PaymentResult(status=PaymentStatus.PROCESSING, provider_ref=intent_id,
                              message="验证通过，等待 Stripe 确认扣款")
-
-
-def hosted_payment_result(payload: dict, session_id: str, checkout_url: str = ""):
-    from gss_contracts import PaymentResult, PaymentStatus
-    from gss_core.chatgpt import _intent_object, payment_intent_from_confirm
-    object_status = str(payload.get("payment_object_status") or "").lower()
-    state = str(payload.get("state") or "").lower()
-    status = str(payload.get("status") or "").lower()
-    intent = _intent_object(payload)
-    intent_id, secret, _ = payment_intent_from_confirm(payload)
-    if object_status == "succeeded" or state == "succeeded" or intent.get("status") == "succeeded" or payload.get("payment_status") == "paid":
-        return PaymentResult(status=PaymentStatus.SUCCEEDED, provider_ref=intent_id or session_id, message="支付成功")
-    if intent.get("status") == "requires_action":
-        next_action = intent.get("next_action") or {}
-        sdk = next_action.get("use_stripe_sdk") or {}
-        kind = str(sdk.get("type") or next_action.get("type") or "")
-        result = _result_from_intent(intent, intent_id, secret)
-        action = dict(result.next_action or {})
-        action["challenge_type"] = kind
-        action["checkout_url"] = checkout_url
-        # Needed later by the poll endpoint to solve and verify the challenge.
-        action["payment_intent_id"] = intent_id
-        action["client_secret"] = secret or action.get("client_secret")
-        return PaymentResult(status=PaymentStatus.REQUIRES_ACTION, provider_ref=intent_id or session_id,
-                             next_action=action, message="需要完成 Stripe 验证" if kind == "intent_confirmation_challenge" else "需要完成支付验证")
-    if object_status in {"failed", "canceled", "expired"} or state in {"failed", "canceled", "expired"} or status == "expired":
-        return PaymentResult(status=PaymentStatus.DECLINED, provider_ref=intent_id or session_id, message="Hosted Checkout 支付未完成")
-    if intent.get("status") in {"requires_payment_method", "canceled"} or intent.get("last_payment_error"):
-        return _result_from_intent(intent, intent_id, secret)
-    return PaymentResult(status=PaymentStatus.PROCESSING, provider_ref=intent_id or session_id, message="Stripe 正在处理，请等待状态确认")
 
 
 def _confirmation_token(client: ChatGPTClient, *, publishable_key: str, token: str) -> str:

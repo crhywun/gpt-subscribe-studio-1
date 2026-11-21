@@ -9,7 +9,8 @@ description = "共享底座：脱敏日志、配置加载、传输工具（gpt-s
 requires-python = ">=3.10"
 dependencies = [
     "httpx>=0.26.0",
-    "curl_cffi>=0.13.0",
+    "curl_cffi>=0.16.3",
+    "requests>=2.32.0",
 ]
 
 [tool.hatch.build.targets.wheel]
@@ -17,3 +18,7 @@ packages = ["src/gss_core"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "src/gss_core/sentinel_assets" = "gss_core/sentinel_assets"
+"src/gss_core/relogin/runtime/formal_runtime" = "gss_core/relogin/runtime/formal_runtime"
+"src/gss_core/relogin/runtime/node_runtime/package.json" = "gss_core/relogin/runtime/node_runtime/package.json"
+"src/gss_core/relogin/runtime/node_runtime/package-lock.json" = "gss_core/relogin/runtime/node_runtime/package-lock.json"
+"src/gss_core/relogin/runtime/node_runtime/solve_turnstile.mjs" = "gss_core/relogin/runtime/node_runtime/solve_turnstile.mjs"

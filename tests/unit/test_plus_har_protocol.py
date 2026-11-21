@@ -242,7 +242,7 @@ def test_flow_order_matches_capture():
     assert ("POST", "/v1/payment_intents/pi_fixture/confirm") in stripe_calls
 
     phases = [item[1] for item in engine.order if item[0] == "emit"]
-    assert phases == [98, 160, 215, 266, 293, 329, 343]
+    assert phases == [63, 181, 233, 238, 258, 287, 297]
 
 
 def test_confirmation_token_body_matches_capture():
@@ -255,13 +255,14 @@ def test_confirmation_token_body_matches_capture():
             form = values
     assert form is not None
 
-    device = engine.device
     assert form["payment_method_data[type]"] == ["card"]
     assert form["payment_method_data[card][number]"] == ["4242424242424242"]
     assert form["payment_method_data[allow_redisplay]"] == ["always"]
-    assert form["payment_method_data[guid]"] == [device.guid]
-    assert form["payment_method_data[muid]"] == [device.muid]
-    assert form["payment_method_data[sid]"] == [device.sid]
+    assert form["payment_method_data[guid]"] == ["NA"]
+    assert form["payment_method_data[muid]"] == ["NA"]
+    assert form["payment_method_data[sid]"] == ["NA"]
+    assert form["client_context[payment_method_types][0]"] == ["link"]
+    assert form["client_context[payment_method_types][1]"] == ["card"]
     assert form["payment_method_data[radar_options][hcaptcha_token]"] == ["P1_fixture_token"]
     assert form["payment_method_data[pasted_fields]"] == ["number"]
     assert form["setup_future_usage"] == ["off_session"]
@@ -329,15 +330,17 @@ def test_read_only_never_posts_payment(monkeypatch):
     assert posts == []
 
 
-def test_run_har_context_persists_device_and_ids(monkeypatch):
+@pytest.mark.parametrize("amount_minor", [1363, 0])
+def test_run_har_context_persists_device_and_ids(monkeypatch, amount_minor):
     calls = {}
 
     def fake_pay(self):
         calls["device"] = self.device.to_dict()
         self.ctoken = "ctoken_ctx"
-        self.intent_id = "pi_ctx"
-        self.intent_secret = "pi_ctx_secret"
-        self.amount_minor = 1363
+        self.intent_id = "pi_ctx" if amount_minor else "seti_ctx"
+        self.intent_secret = f"{self.intent_id}_secret"
+        self.amount_minor = amount_minor
+        self.amount_verified = True
         self.confirmed = {"status": "success"}
         self.stage = "payment"
         return PaymentOutcome(state="paid", intent_status="succeeded")
@@ -359,8 +362,10 @@ def test_run_har_context_persists_device_and_ids(monkeypatch):
     assert payload["stage"] == "payment"
     assert context["har_device"] == calls["device"]
     assert context["confirmation_token"] == "ctoken_ctx"
-    assert context["intent_id"] == "pi_ctx"
-    assert context["amount_minor"] == 1363
+    assert context["intent_id"] == ("pi_ctx" if amount_minor else "seti_ctx")
+    assert context["amount_minor"] == amount_minor
+    assert context["amount"] == amount_minor
+    assert context["quoted"] is True
     assert context["app_confirmation_started"] is True
 
 
@@ -452,6 +457,120 @@ def test_quote_guard_allows_equal_or_lower_total():
 
 def test_quote_guard_skipped_without_expected():
     h = build_harness()
-    h.expected_amount_minor = 0
+    h.expected_amount_minor = None
     h.amount_minor = 9999
     assert h._quote_guard() is None
+
+
+def test_zero_confirmed_quote_pauses_before_a_nonzero_charge():
+    h = build_harness()
+    h.expected_amount_minor = 0
+    h.amount_minor = 1
+    result = h._quote_guard()
+    assert result is not None and result.state == "pending"
+    assert h.stage == "checkout"
+
+
+def test_elements_refresh_reuses_session_and_current_quote():
+    h = build_harness(currency="PHP")
+    h.custom_payment_method_ids = ["cpmt_fixture"]
+    h.amount_minor = 55000
+    initial = h._elements_params()
+    assert initial["custom_payment_methods[0]"] == "cpmt_fixture"
+    assert initial["currency"] == "php"
+    assert "session_id" not in initial
+    h._elements_session()
+    h.amount_minor = 49107
+    refreshed = h._elements_params()
+    assert refreshed["session_id"] == "elements_session_fixture"
+    assert refreshed["deferred_intent[amount]"] == "49107"
+    assert "currency" not in refreshed
+    assert "custom_payment_methods[0]" not in refreshed
+
+
+@pytest.mark.parametrize("amount_minor,expected_keys", [
+    (0, {"checkout_session_id", "confirm_token", "selected_payment_method_type"}),
+    (1363, {"checkout_session_id", "save_payment_method_for_reuse",
+            "confirm_token", "selected_payment_method_type"}),
+])
+def test_confirm_body_matches_amount(amount_minor, expected_keys):
+    """0 元结账确认体 3 个字段；非零带 save 标志。"""
+    engine = PlusHarProtocol(
+        client=SimpleNamespace(), session="", checkout_url="", checkout_id=CHECKOUT_ID,
+        publishable_key="pk_fixture", card={}, billing={}, proxy=None, currency="USD",
+    )
+    engine.amount_minor = amount_minor
+    engine.ctoken = "ctoken_fixture"
+    body = engine._confirm_body()
+    assert set(body) == expected_keys
+    if amount_minor:
+        assert body["save_payment_method_for_reuse"] is True
+
+
+@pytest.mark.parametrize("amount_minor,redisplay,has_link_signup", [
+    (49107, "always", True),
+    (0, "limited", False),
+])
+def test_confirmation_token_form_matches_capture(amount_minor, redisplay, has_link_signup):
+    """付费走 always+linkSignup；0 元走 limited 且无 linkSignup；遗留指纹均为 NA。"""
+    engine = PlusHarProtocol(
+        client=SimpleNamespace(), session="", checkout_url="", checkout_id=CHECKOUT_ID,
+        publishable_key="pk_fixture", card={"number": "4242424242424242", "cvc": "123",
+                                            "exp_month": "11", "exp_year": "28"},
+        billing={"line1": "1 Main St", "city": "Portland", "state": "OR",
+                 "postal_code": "97211", "country": "US", "name": "Fixture"},
+        proxy=None, currency="USD",
+    )
+    engine.mode = "off"
+    engine.amount_minor = amount_minor
+    form = engine._confirmation_token_form()
+    assert form["payment_method_data[allow_redisplay]"] == redisplay
+    elements = [v for k, v in form.items() if k.endswith("additional_elements][2]")]
+    assert ("linkSignup" in elements) is has_link_signup
+    assert form["payment_method_data[guid]"] == "NA"
+    assert form["payment_method_data[muid]"] == "NA"
+    assert form["payment_method_data[sid]"] == "NA"
+    assert form["client_context[payment_method_types][0]"] == "link"
+    assert form["client_context[payment_method_types][1]"] == "card"
+    assert form["payment_method_data[pasted_fields]"] == "number"
+    assert form["payment_method_data[referrer]"] == "https://chatgpt.com"
+    assert form["client_context[currency]"] == "usd"
+
+
+def test_zero_quote_stops_full_flow_before_creating_a_payment_token():
+    h = build_harness()
+    h.expected_amount_minor = 0
+    result = h.pay()
+    assert result.state == "pending"
+    assert not any(route == "/v1/confirmation_tokens" for _, route in h.stripe.calls)
+    assert not any(route.endswith("/checkout/confirm") for _, route, _ in h.app.calls)
+
+
+def test_context_uses_explicit_confirmed_zero_instead_of_stale_quote(monkeypatch):
+    def changed_quote(self):
+        self.amount_minor = 1
+        self.amount_verified = True
+        return self._quote_guard()
+    monkeypatch.setattr(PlusHarProtocol, "pay", changed_quote)
+    context = {"amount_minor": 1000}
+    spec = {"checkout_id": CHECKOUT_ID, "publishable_key": "pk_fixture", "currency": "USD",
+            "country": "US", "expected_amount": "0.00", "amount": "10.00"}
+    result = run_har_context(StubClient(), context, spec, billing={"country": "US"})
+    assert result["state"] == "pending"
+    assert context["amount_minor"] == 1
+    assert not context.get("confirmation_token")
+
+
+def test_failure_before_quote_does_not_replace_existing_amount_with_zero(monkeypatch):
+    from decimal import Decimal
+    from gss_contracts.errors import DomainError, ErrorCode
+    def failure(self):
+        raise DomainError(ErrorCode.INVALID_SESSION, "fixture session failure")
+    monkeypatch.setattr(PlusHarProtocol, "pay", failure)
+    context = {"amount_minor": 1234, "amount": Decimal("12.34"), "quoted": True}
+    spec = {"checkout_id": CHECKOUT_ID, "publishable_key": "pk_fixture", "currency": "USD",
+            "country": "US", "amount": "12.34"}
+    result = run_har_context(StubClient(), context, spec, billing={"country": "US"})
+    assert result["state"] != "paid"
+    assert context["amount_minor"] == 1234
+    assert context["amount"] == Decimal("12.34")

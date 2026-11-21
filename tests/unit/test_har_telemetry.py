@@ -16,7 +16,7 @@ from gss_core.har_telemetry import (
     catalog_info,
 )
 
-HAR_SHA = "230330059dc8633c73ed695440ceb7019e7ef03be3fa419e36e7005bdb4e9e38"
+HAR_SHA = "72aa07e9b852c311a85f41114859ef68d69647da748d965f5225978a698f2bf8"
 CAPTURED_STRIPE_JS_ID = "2e066c68-cff7-4d6c-9039-6ef335151673"
 CAPTURED_EMAIL = "fixture@example.test"
 
@@ -35,7 +35,7 @@ class Recorder:
         return httpx.Client(transport=httpx.MockTransport(self.handler))
 
 
-def build(recorder: Recorder, **kwargs):
+def build(recorder: Recorder, *, legacy_fingerprints=False, **kwargs):
     device = DeviceProfile.random(country="JP", seed="telemetry")
     ctx = TelemetryContext(
         device=device,
@@ -47,7 +47,7 @@ def build(recorder: Recorder, **kwargs):
         customer_id="cus_fixture",
         **kwargs,
     )
-    return device, StripeTelemetry(recorder.client(), ctx)
+    return device, StripeTelemetry(recorder.client(), ctx, legacy_fingerprints=legacy_fingerprints)
 
 
 def _decode_fingerprint(request: httpx.Request) -> dict:
@@ -58,14 +58,15 @@ def _decode_fingerprint(request: httpx.Request) -> dict:
 def test_catalog_matches_capture():
     info = catalog_info()
     assert info["har_sha256"] == HAR_SHA
-    assert info["events"] == 291
-    assert info["unique_events"] == 146
-    assert info["stripe_event_posts"] == 88
+    assert info["events"] == 271
+    assert info["unique_events"] == 137
+    assert info["stripe_event_posts"] == 89
+    assert info["stripe_js_build"] == "334e88f07c"
 
 
 def test_fingerprint_registration_shape():
     recorder = Recorder()
-    device, telemetry = build(recorder)
+    device, telemetry = build(recorder, legacy_fingerprints=True)
     original = (device.guid, device.muid, device.sid)
     telemetry.register()
 
@@ -125,7 +126,7 @@ def test_events_are_batched_in_capture_order():
 
 def test_no_captured_device_or_identity_survives():
     recorder = Recorder()
-    device, telemetry = build(recorder)
+    device, telemetry = build(recorder, legacy_fingerprints=True)
     original = (device.guid, device.muid, device.sid)
     telemetry.register()
     telemetry.emit_through(PHASE_TAX_ID)
@@ -174,3 +175,17 @@ def test_passive_captcha_token_reaches_events():
         events = json.loads(dict(urllib.parse.parse_qsl(request.content.decode()))["events"])
         seen += sum(1 for e in events if e.get("passive_captcha_token") == "P1_fixture_token")
     assert seen > 0
+
+
+def test_rum_schema_version_is_not_a_stripe_js_build():
+    recorder = Recorder()
+    _, telemetry = build(recorder)
+    telemetry.flush()
+    rum = []
+    for request in recorder.requests:
+        if request.url.host != "r.stripe.com":
+            continue
+        events = json.loads(dict(urllib.parse.parse_qsl(request.content.decode()))["events"])
+        rum.extend(event for event in events if event.get("event_name") == "rum.stripejs")
+    assert len(rum) == 7
+    assert {event["version"] for event in rum} == {"3"}

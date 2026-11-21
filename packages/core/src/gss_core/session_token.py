@@ -6,6 +6,8 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Dict
 
+from .session_fingerprint import merge_fingerprints, normalize_fingerprint
+
 
 @dataclass
 class SessionBundle:
@@ -14,6 +16,34 @@ class SessionBundle:
     device_id: str = ""
     oai_session_id: str = ""
     cookies: Dict[str, str] = field(default_factory=dict)
+    fingerprint: Dict[str, Any] = field(default_factory=dict)
+
+
+_SESSION_COOKIE = "__Secure-next-auth.session-token"
+
+
+def session_cookie_value(cookies: Dict[str, str]) -> str:
+    """NextAuth splits long session cookies into numbered .0/.1 chunks."""
+    chunks = sorted((int(name.rsplit(".", 1)[1]), str(value))
+                    for name, value in cookies.items()
+                    if name.startswith(_SESSION_COOKIE + ".") and name.rsplit(".", 1)[1].isdigit())
+    if chunks and [index for index, _ in chunks] == list(range(len(chunks))):
+        return "".join(value for _, value in chunks)
+    return str(cookies.get(_SESSION_COOKIE) or "")
+
+
+def canonical_session_cookies(cookies: Dict[str, str], session_token: str) -> Dict[str, str]:
+    """Send one coherent cookie family, keeping valid exported chunks intact."""
+    values = dict(cookies)
+    chunks = [name for name in values if name.startswith(_SESSION_COOKIE + ".")
+              and name.rsplit(".", 1)[1].isdigit()]
+    if session_token and chunks and session_cookie_value(values) == session_token:
+        values.pop(_SESSION_COOKIE, None)
+    elif session_token:
+        for name in chunks:
+            values.pop(name)
+        values[_SESSION_COOKIE] = session_token
+    return values
 
 
 def parse_session(raw: str) -> str:
@@ -39,7 +69,7 @@ def parse_session_bundle(raw: str) -> SessionBundle:
         return _from_mapping(data)
     if ";" in text and "=" in text and not text.lstrip().startswith("eyJ"):
         cookies = _parse_cookie_header(text)
-        if "__Secure-next-auth.session-token" in cookies or "oai-did" in cookies:
+        if session_cookie_value(cookies) or "oai-did" in cookies:
             raise ValueError("请粘贴包含 accessToken 的整段 session JSON，仅 Cookie 不够")
     
     # 识别 JWE（5段）vs JWS（3段）
@@ -69,14 +99,16 @@ def _from_mapping(data: Any) -> SessionBundle:
         token = _first_string(data["user"], ("accessToken", "access_token", "token"))
     cookies = dict(inner.cookies)
     cookies.update(_cookies_of(data))
+    fingerprint = merge_fingerprints(inner.fingerprint, normalize_fingerprint(data))
     session_token = (
         _first_string(data, ("sessionToken", "session_token", "__Secure-next-auth.session-token"))
-        or cookies.get("__Secure-next-auth.session-token")
+        or session_cookie_value(cookies)
         or inner.session_token
     )
     device_id = (
         _first_string(data, ("oai-did", "oai_did", "deviceId", "device_id"))
         or cookies.get("oai-did")
+        or fingerprint.get("device_id")
         or inner.device_id
     )
     statsig = data.get("statsigContext")
@@ -93,8 +125,7 @@ def _from_mapping(data: Any) -> SessionBundle:
         token = nested.strip()
     if not token:
         raise ValueError("JSON 中没有 accessToken")
-    if session_token:
-        cookies.setdefault("__Secure-next-auth.session-token", session_token)
+    cookies = canonical_session_cookies(cookies, session_token)
     if device_id:
         cookies.setdefault("oai-did", device_id)
     return SessionBundle(
@@ -103,6 +134,7 @@ def _from_mapping(data: Any) -> SessionBundle:
         device_id=device_id,
         oai_session_id=session_id,
         cookies=cookies,
+        fingerprint=fingerprint,
     )
 
 

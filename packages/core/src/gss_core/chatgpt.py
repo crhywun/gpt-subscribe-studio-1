@@ -19,7 +19,10 @@ from gss_core.countries import currency_for, locale_for, timezone_for
 from gss_core.money import quote_from_payload
 from gss_core.redaction import redact_sensitive
 from gss_core.sentinel import extract_attestation, extract_build, header_value, mint, so_header_value
-from gss_core.session_token import SessionBundle, parse_session_bundle
+from gss_core.session_token import (
+    SessionBundle, canonical_session_cookies, parse_session_bundle, session_cookie_value,
+)
+from gss_core.session_fingerprint import chromium_ua, fingerprint_os, merge_fingerprints
 
 APP_BASE = "https://chatgpt.com"
 ACCOUNTS_CHECK_PATH = "/backend-api/accounts/check/v4-2023-04-27"
@@ -330,6 +333,22 @@ def parse_account_check(payload: Dict[str, Any], *, account_id: str = "") -> Dic
     if not is_free:
         parsed_campaigns = []
     plus_campaigns = [campaign for campaign in parsed_campaigns if campaign["key"] == "plus"]
+    offers = item.get("eligible_offers") if isinstance(item.get("eligible_offers"), dict) else {}
+    offer_ids = [
+        str(offer.get("id"))
+        for offer in (offers.get("offers") or [])
+        if isinstance(offer, dict) and offer.get("id")
+    ]
+    discount = entitlement.get("discount") if isinstance(entitlement.get("discount"), dict) else {}
+    applied = None
+    if discount.get("promo_campaign_id"):
+        applied = {
+            "promo_campaign_id": str(discount["promo_campaign_id"]),
+            "discount_type": discount.get("discount_type"),
+            "discount_percentage": discount.get("amount"),
+            "duration_num_periods": discount.get("duration_num_periods"),
+            "discount_expires_at": discount.get("discount_expires_at"),
+        }
     return {
         "account_id": str(account.get("account_id") or account_key or ""),
         "current_plan_type": plan_type or None,
@@ -337,6 +356,9 @@ def parse_account_check(payload: Dict[str, Any], *, account_id: str = "") -> Dic
         "is_free": is_free,
         "plus_eligible": bool(is_free and plus_campaigns),
         "campaigns": parsed_campaigns,
+        "default_offer_id": str(offers.get("default_offer_id") or "") or None,
+        "offer_ids": offer_ids,
+        "applied_promo": applied,
     }
 
 
@@ -355,17 +377,32 @@ def _checkout_body(
     if str(plan) == "team":
         seats = clamp_team_seats(seat_quantity)
         interval = "year" if str(price_interval).lower() == "year" else "month"
+        # HAR 证实 Team 已迁移到 Stripe Custom Checkout（checkout_ui_mode=custom +
+        # manual approval），不再走旧的 redirect 托管长链。字段对齐官方抓包。
+        cancel_url = (
+            f"{APP_BASE}/?cta_tab=business&highlight_plan=team&default_tab=business"
+            f"&source=chatgpt_web_merged&numSeats={seats}&selectedPlan={interval}"
+            f"&standardSeats={seats}&premiumSeats=0#pricing"
+        )
         body: Dict[str, Any] = {
             "entry_point": "team_workspace_purchase_modal",
             "plan_name": "chatgptteamplan",
             "billing_details": {"country": country, "currency": currency},
-            "cancel_url": f"{APP_BASE}/",
-            "checkout_ui_mode": "redirect",
+            "cancel_url": cancel_url,
+            "checkout_source": "chatgpt_web_merged",
+            "supports_saved_payment_link": True,
+            "checkout_appearance": "light",
+            "purchase_attempt_id": str(uuid.uuid4()),
+            "checkout_ui_mode": "custom",
             "check_card_proxy": True,
             "team_plan_data": {
                 "workspace_name": (workspace_name or "Team Workspace")[:80],
                 "price_interval": interval,
                 "seat_quantity": seats,
+                "seat_quantities": [
+                    {"seat_type": "default", "quantity": seats},
+                    {"seat_type": "prolite", "quantity": 0},
+                ],
             },
         }
         code = str(promo_code or "").strip()
@@ -384,9 +421,11 @@ def _checkout_body(
         "checkout_ui_mode": "custom",
     }
     campaign_id = str(promo_campaign_id or "").strip()[:120]
-    if promo or campaign_id:
+    # 优惠由账号资格决定、人工选择；没有选中活动时不带 promo_campaign，
+    # 不再回落到任何默认活动。
+    if campaign_id:
         body["promo_campaign"] = {
-            "promo_campaign_id": campaign_id or "plus-1-month-free",
+            "promo_campaign_id": campaign_id,
             "is_coupon_from_query_param": False,
         }
     # Personal Plus/Go campaigns use promo_campaign_id. Keep promo_code for the
@@ -418,6 +457,7 @@ class CheckoutSession:
     customer_session_client_secret: str = ""
     checkout_kind: str = "custom"
     confirm_return_url: str = ""
+    refreshed_session: Optional[str] = field(default=None, repr=False)
 
 
 def jwt_account_id(access_token: str) -> str:
@@ -448,9 +488,9 @@ def _new_session(*, proxy: Optional[str], timeout: float, impersonate: str = _IM
             "缺少 curl_cffi，无法用浏览器指纹请求 ChatGPT",
         ) from exc
     try:
-        session = CurlSession(impersonate=impersonate, timeout=timeout)
+        session = CurlSession(impersonate=impersonate, timeout=timeout, default_headers=False)
     except Exception:
-        session = CurlSession(impersonate="chrome150", timeout=timeout)
+        session = CurlSession(impersonate="chrome150", timeout=timeout, default_headers=False)
     if hasattr(session, "trust_env"):
         session.trust_env = False
     proxy = str(proxy or "").strip()
@@ -479,6 +519,46 @@ class ChatGPTClient:
     _stripe_http: Any = field(default=None, repr=False)
     _stripe_js_id: str = field(default="", repr=False)
     _elements_session_id: str = field(default="", repr=False)
+    fingerprint: Dict[str, Any] = field(default_factory=dict, repr=False)
+    _refresh_outcome: str = field(default="not_attempted", repr=False)
+    _refresh_status: int = field(default=0, repr=False)
+    _managed_cookie_names: set[str] = field(default_factory=set, repr=False)
+
+    def __post_init__(self) -> None:
+        self.language = str(self.fingerprint.get("locale") or self.language)
+        self.timezone = str(self.fingerprint.get("timezone") or self.timezone)
+
+    def use_browser_defaults(self, defaults: Dict[str, Any]) -> None:
+        """Fill missing values from an order's browser, retaining session overrides."""
+        self.fingerprint = merge_fingerprints(defaults, self.fingerprint)
+        self.__post_init__()
+        for handle in (self._http, self._stripe_http):
+            if handle is not None:
+                for name in list(handle.headers):
+                    if name.lower().startswith("sec-ch-ua"):
+                        handle.headers.pop(name, None)
+                identity = self._identity_headers()
+                if handle is self._stripe_http:
+                    identity = {key: value for key, value in identity.items()
+                                if key in {"User-Agent", "Accept-Language"} or key.startswith("sec-ch-ua")}
+                handle.headers.update(identity)
+
+    @property
+    def browser_timezone_offset_min(self) -> int:
+        if not self.fingerprint.get("timezone"):
+            return 0
+        from datetime import datetime
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+        try:
+            offset = datetime.now(ZoneInfo(self.timezone)).utcoffset()
+            return -int(offset.total_seconds() // 60) if offset else 0
+        except (ValueError, ZoneInfoNotFoundError):
+            return 0
+
+    def apply_region_defaults(self, country: str) -> None:
+        """Billing country supplies defaults; recorded browser values take priority."""
+        self.language = str(self.fingerprint.get("locale") or locale_for(country))
+        self.timezone = str(self.fingerprint.get("timezone") or timezone_for(country))
 
     @classmethod
     def from_raw_session(cls, raw: str, proxy: Optional[str] = None) -> "ChatGPTClient":
@@ -496,19 +576,28 @@ class ChatGPTClient:
             device_id=device,
             extra_cookies=dict(bundle.cookies),
             oai_session_id=session_id,
+            fingerprint=dict(bundle.fingerprint),
         )
 
     def _cookie_header(self) -> str:
-        values: Dict[str, str] = dict(self.extra_cookies)
-        if self.session_token:
-            values.setdefault("__Secure-next-auth.session-token", self.session_token)
+        values = canonical_session_cookies(self.extra_cookies, self.session_token)
         if self.device_id:
             values["oai-did"] = self.device_id
         return "; ".join(f"{name}={value}" for name, value in values.items() if name and value is not None)
 
     @property
     def profile(self) -> dict:
-        return _pick_profile(getattr(self, "device_id", "") or "")
+        ua = str(self.fingerprint.get("ua") or "")
+        if not ua:
+            return _pick_profile(getattr(self, "device_id", "") or "")
+        key = fingerprint_os(ua, str(self.fingerprint.get("platform") or ""))
+        profile = dict(_PROFILES[key])
+        profile["key"] = key
+        version = re.search(r"(?:Chrome|Chromium)/([\d.]+)", ua)
+        profile["build"] = version.group(1) if version else profile["builds"][0]
+        profile["hints"] = dict(profile["hints"]) if chromium_ua(ua) else {}
+        profile["hints"].update(self.fingerprint.get("client_hints") or {})
+        return profile
 
     @property
     def chrome_build(self) -> str:
@@ -520,20 +609,38 @@ class ChatGPTClient:
 
     @property
     def sec_ch_ua(self) -> str:
+        recorded = (self.fingerprint.get("client_hints") or {}).get("sec-ch-ua")
+        if recorded:
+            return str(recorded)
+        if self.fingerprint.get("ua") and not chromium_ua(self.ua):
+            return ""
         major = self.chrome_major
         return ('"Google Chrome";v="' + major + '", "Chromium";v="' + major
                 + '", "Not(A:Brand";v="24"')
 
     @property
     def ua(self) -> str:
-        return self.profile["ua"].format(build=self.chrome_build)
+        return str(self.fingerprint.get("ua") or self.profile["ua"].format(build=self.chrome_build))
 
     @property
     def sentinel_profile(self) -> dict:
         p = self.profile
-        return {"platform": p["platform"], "platform_label": p["label"],
-                "screen_w": p["screen"][0], "screen_h": p["screen"][1],
-                "avail_h": p["screen"][2], "cores": 8}
+        values = {"platform": p["platform"], "platform_label": p["label"],
+                  "screen_w": p["screen"][0], "screen_h": p["screen"][1],
+                  "avail_h": p["screen"][2], "cores": 8}
+        values.update({key: self.fingerprint[key] for key in values if key in self.fingerprint})
+        return values
+
+    @property
+    def browser_identity(self) -> dict:
+        """The same values feed account requests and the checkout device profile."""
+        headers = self._identity_headers()
+        return {
+            "ua": self.ua, "locale": self.language, "timezone": self.timezone,
+            **self.sentinel_profile,
+            **self.fingerprint,
+            "client_hints": {key: value for key, value in headers.items() if key.startswith("sec-ch-ua")},
+        }
 
     def _identity_headers(self) -> Dict[str, str]:
         headers = {
@@ -559,6 +666,11 @@ class ChatGPTClient:
             **self.profile["hints"],
             "Cookie": self._cookie_header(),
         }
+        if self.fingerprint.get("accept_language"):
+            headers["Accept-Language"] = str(self.fingerprint["accept_language"])
+        if "client_hints" in self.fingerprint or (self.fingerprint.get("ua") and not chromium_ua(self.ua)):
+            headers = {key: value for key, value in headers.items() if not key.startswith("sec-ch-ua")}
+        headers.update(self.fingerprint.get("client_hints") or {})
         if not self.access_token:
             # 仅凭 session cookie 换 token 时不发空的 Bearer。
             headers.pop("Authorization")
@@ -585,10 +697,24 @@ class ChatGPTClient:
             headers["OpenAI-Sentinel-SO-Token"] = self.sentinel_so
         return headers
 
+    def export_session(self) -> str:
+        """Transfer renewed credentials between order stages in memory only."""
+        return json.dumps({
+            "accessToken": self.access_token, "sessionToken": self.session_token,
+            "deviceId": self.device_id, "sessionId": self.oai_session_id,
+            "cookies": dict(self.extra_cookies), "fingerprint": dict(self.fingerprint),
+        }, ensure_ascii=False)
+
+    def _sync_identity_headers(self) -> None:
+        if self._http is None:
+            return
+        for key in list(self._http.headers):
+            if str(key).lower() in {"authorization", "chatgpt-account-id", "cookie"}:
+                self._http.headers.pop(key, None)
+        self._http.headers.update(self._identity_headers())
+
     def _merge_cookies(self) -> None:
         jar = getattr(self.http, "cookies", None)
-        if jar is None:
-            return
         gathered: Dict[str, str] = {}
         try:
             getter = getattr(jar, "get_dict", None)
@@ -605,45 +731,70 @@ class ChatGPTClient:
                 gathered.update({str(k): str(v) for k, v in jar.items()})
         except Exception:
             gathered = {}
+        def auth_cookie(name: str) -> bool:
+            return name == "__Secure-next-auth.session-token" or name.startswith("__Secure-next-auth.session-token.")
+        if jar is not None:
+            had_auth_cookie = any(auth_cookie(name) for name in self._managed_cookie_names)
+            for name in self._managed_cookie_names - set(gathered):
+                self.extra_cookies.pop(name, None)
+            if had_auth_cookie and not any(auth_cookie(name) for name in gathered):
+                self.session_token = ""
+            self._managed_cookie_names = set(gathered)
         for name, value in gathered.items():
             if name and value is not None:
                 self.extra_cookies[str(name)] = str(value)
-        self.http.headers.update(self._identity_headers())
+        if any(auth_cookie(name) for name in gathered):
+            self.session_token = session_cookie_value(gathered)
+        self.extra_cookies = canonical_session_cookies(self.extra_cookies, self.session_token)
+        self._sync_identity_headers()
 
     def refresh_session(self) -> bool:
-        """用当前出口 IP 请求 /api/auth/session，换取与本批次出口一致的 accessToken 与 cookie。
+        """Refresh via /api/auth/session on the same proxy and browser identity.
 
-        结账地区由出口代理决定（align_proxy_region），session 本身不绑定国家；
-        刷新的目的是让本次请求携带的 accessToken / oai-sc 等 cookie 与出口 IP
-        同批次，降低 Cloudflare 403 与 unusual activity 概率。
-
-        软失败：session-token 缺失/失效、上游报错都返回 False，调用方沿用原
-        session 继续，不阻断结账。刷新结果只在内存，不落库。
+        Keep the existing credentials on refresh failure. The recorded outcome
+        distinguishes missing/empty authentication from network/upstream failure.
+        Updated tokens, account headers and cookies stay in memory.
         """
+        self._refresh_status = 0
         if not self.session_token:
+            self._refresh_outcome = "missing_cookie"
             return False
+        self._refresh_outcome = "transport_error"
         try:
             response = self.http.get(
                 f"{APP_BASE}/api/auth/session",
-                headers=self._route_headers("/api/auth/session"),
+                headers={**self._route_headers("/api/auth/session"),
+                         "Cache-Control": "no-cache", "Pragma": "no-cache"},
                 timeout=self.timeout,
             )
         except Exception as exc:
             logger.warning("session 刷新失败（继续用原 session）: %s", redact_sensitive(str(exc))[:200])
             return False
         status = int(getattr(response, "status_code", 0) or 0)
+        self._refresh_status = status
         if status >= 400:
+            self._refresh_outcome = "upstream_error"
             logger.warning("session 刷新失败（HTTP %s），继续用原 session", status)
             return False
-        payload = _json(response)
+        try:
+            payload = response.json()
+        except (ValueError, TypeError):
+            payload = None
+        if not isinstance(payload, dict) or (payload.get("accessToken") is not None
+                                             and not isinstance(payload["accessToken"], str)):
+            self._refresh_outcome = "invalid_response"
+            logger.warning("session 刷新响应格式异常，保留原凭据")
+            return False
         token = str(payload.get("accessToken") or "").strip()
         if not token:
-            # session-token 已失效时上游返回 200 + 空 accessToken。
-            logger.warning("session 刷新未返回 accessToken（session-token 可能已失效），继续用原 session")
+            self._refresh_outcome = "empty_session"
+            logger.warning("session 刷新未返回 accessToken，继续用原 session")
             return False
         self.access_token = token
+        self.account_id = jwt_account_id(token)
         self._merge_cookies()
-        logger.info("session 刷新成功，已与本批次出口对齐")
+        self._refresh_outcome = "ok"
+        logger.info("session 刷新成功，已同步 accessToken、账号请求头与 cookie")
         return True
 
     def warmup(self, *, page_url: str = "") -> None:
@@ -696,8 +847,7 @@ class ChatGPTClient:
 
     def prepare_risk(self, *, flow: str, page_url: str = "", country: str = "") -> None:
         if country:
-            self.language = locale_for(country)
-            self.timezone = timezone_for(country)
+            self.apply_region_defaults(country)
         url = page_url or f"{APP_BASE}/"
         self.warmup(page_url=url)
         self.mint_sentinel(flow=flow, page_url=url)
@@ -709,9 +859,7 @@ class ChatGPTClient:
             jar = getattr(self._http, "cookies", None)
             setter = getattr(jar, "set", None) if jar is not None else None
             if callable(setter):
-                cookies = dict(self.extra_cookies)
-                if self.session_token:
-                    cookies.setdefault("__Secure-next-auth.session-token", self.session_token)
+                cookies = canonical_session_cookies(self.extra_cookies, self.session_token)
                 if self.device_id:
                     cookies["oai-did"] = self.device_id
                 for name, value in cookies.items():
@@ -726,6 +874,7 @@ class ChatGPTClient:
                             continue
                     except Exception:
                         continue
+                    self._managed_cookie_names.add(str(name))
             self._http.headers.update(self._identity_headers())
         return self._http
 
@@ -736,6 +885,9 @@ class ChatGPTClient:
             self._stripe_http.headers.update(
                 {
                     "User-Agent": self.ua,
+                    "Accept-Language": self._identity_headers()["Accept-Language"],
+                    **{key: value for key, value in self._identity_headers().items()
+                       if key.startswith("sec-ch-ua")},
                     "Origin": "https://js.stripe.com",
                     "Referer": "https://js.stripe.com/",
                     "Content-Type": "application/x-www-form-urlencoded",
@@ -782,50 +934,90 @@ class ChatGPTClient:
             raise DomainError(code, f"{prefix}失败：ChatGPT 暂时返回 {status}，请换档位或稍后重试")
         raise DomainError(code, f"{prefix}: HTTP {status} {body}")
 
+    def _authentication_error(self, path: str) -> DomainError:
+        refresh = getattr(self, "_refresh_outcome", "not_attempted")
+        refresh_status = getattr(self, "_refresh_status", 0)
+        logger.warning("upstream_auth_rejected path=%s status=401 refresh=%s refresh_status=%s",
+                       path, refresh, refresh_status)
+        code = ErrorCode.CHECKOUT_UPSTREAM_ERROR
+        if refresh == "missing_cookie":
+            code = ErrorCode.INVALID_SESSION
+            message = f"{path} 返回 401；输入缺少 sessionToken，请重新导出包含 cookies 和指纹的完整 session JSON"
+        elif refresh == "empty_session":
+            code = ErrorCode.SESSION_EXPIRED
+            message = f"{path} 返回 401，且 /api/auth/session 未返回 accessToken；请在原浏览器重新登录并导出完整 session"
+        elif refresh == "invalid_response":
+            message = f"{path} 返回 401；会话刷新接口响应格式异常，原凭据已保留"
+        elif refresh == "transport_error":
+            message = f"{path} 返回 401；会话刷新连接失败，原凭据已保留，请重试连接"
+        elif refresh == "upstream_error":
+            message = f"{path} 返回 401；会话刷新接口返回 HTTP {refresh_status}，原凭据已保留"
+        elif refresh == "ok":
+            message = f"{path} 在刷新 accessToken 后仍返回 401（认证被拒绝）；请重新导出同一浏览器中的完整 session"
+        else:
+            message = f"{path} 返回 401（认证被拒绝），请重新导出完整 session"
+        return DomainError(code, message, {"endpoint": path, "http_status": 401,
+                                          "refresh": refresh, "refresh_status": refresh_status})
+
+    def _get_with_session_retry(self, path: str, *, params: Optional[Dict[str, Any]] = None,
+                                expected_account: str = "") -> Any:
+        """GET 遇到 401 先刷新会话再重试一次。
+
+        HAR（1029 与 1114 半价）里都能看到同样的模式：
+        accounts/check 401 → /api/auth/session 200 → accounts/check 200。
+        刷新成功后才重试；失败原因由调用方按接口与刷新结果报告。
+        """
+        def once() -> Any:
+            return self.http.get(
+                f"{APP_BASE}{path}",
+                params=params or {},
+                headers=self._route_headers(path),
+                timeout=self.timeout,
+            )
+
+        response = once()
+        if int(getattr(response, "status_code", 0) or 0) == 401:
+            logger.info("upstream_auth_retry method=GET path=%s attempt=1", path)
+            if self.refresh_session():
+                if expected_account and self.account_id != expected_account:
+                    logger.warning("upstream_auth_account_changed path=%s", path)
+                    raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR,
+                                      f"{path} 刷新后的账号与原结账不一致，已保留原结账，请重新导出同一账号的 session")
+                response = once()
+        return response
+
     def hydrate(self) -> None:
         if not self.account_id:
             self.account_id = jwt_account_id(self.access_token)
         if self.account_id:
             return
-        me = self.http.get(
-            f"{APP_BASE}/backend-api/me",
-            headers=self._route_headers("/backend-api/me"),
-            timeout=self.timeout,
-        )
-        if int(getattr(me, "status_code", 0) or 0) == 401:
-            raise DomainError(ErrorCode.INVALID_SESSION, "Session 无效或已过期")
-        if int(getattr(me, "status_code", 0) or 0) >= 400:
-            check = self.http.get(
-                f"{APP_BASE}{ACCOUNTS_CHECK_PATH}",
-                params={"timezone_offset_min": "0"},
-                headers=self._route_headers(ACCOUNTS_CHECK_PATH),
-                timeout=self.timeout,
-            )
-            if int(getattr(check, "status_code", 0) or 0) == 401:
-                raise DomainError(ErrorCode.INVALID_SESSION, "Session 无效或已过期")
-            if int(getattr(check, "status_code", 0) or 0) >= 400:
-                self._raise(ErrorCode.INVALID_SESSION, me, "读取账号")
-            payload = _json(check)
-        else:
-            payload = _json(me)
-        self.account_id = _account_id(payload)
+        me = self._get_with_session_retry("/backend-api/me")
+        me_status = int(getattr(me, "status_code", 0) or 0)
+        self.account_id = _account_id(_json(me)) if 200 <= me_status < 300 else ""
         if not self.account_id:
-            raise DomainError(ErrorCode.INVALID_SESSION, "无法从 session 解析账号 id")
-        self.http.headers.update(self._identity_headers())
+            check = self._get_with_session_retry(
+                ACCOUNTS_CHECK_PATH, params={"timezone_offset_min": str(self.browser_timezone_offset_min)})
+            check_status = int(getattr(check, "status_code", 0) or 0)
+            if check_status == 401:
+                raise self._authentication_error(ACCOUNTS_CHECK_PATH)
+            if check_status >= 400:
+                self._raise(ErrorCode.CHECKOUT_UPSTREAM_ERROR, check, "读取账号（accounts/check）")
+            self.account_id = _account_id(_json(check))
+        if not self.account_id:
+            raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR,
+                              "账号接口响应缺少 account_id，尚未创建结账；请保留原 session 并重试查询")
+        self._sync_identity_headers()
 
-    def promo_eligibility(self, *, timezone_offset_min: int = 0) -> Dict[str, Any]:
+    def promo_eligibility(self, *, timezone_offset_min: Optional[int] = None) -> Dict[str, Any]:
         """读取 v4 账号检查并返回可安全展示/复用的活动摘要。"""
         if not self.account_id:
             self.hydrate()
-        response = self.http.get(
-            f"{APP_BASE}{ACCOUNTS_CHECK_PATH}",
-            params={"timezone_offset_min": str(int(timezone_offset_min))},
-            headers=self._route_headers(ACCOUNTS_CHECK_PATH),
-            timeout=self.timeout,
-        )
+        offset = self.browser_timezone_offset_min if timezone_offset_min is None else int(timezone_offset_min)
+        response = self._get_with_session_retry(
+            ACCOUNTS_CHECK_PATH, params={"timezone_offset_min": str(offset)})
         status = int(getattr(response, "status_code", 0) or 0)
         if status == 401:
-            raise DomainError(ErrorCode.INVALID_SESSION, "Session 无效或已过期")
+            raise self._authentication_error(ACCOUNTS_CHECK_PATH)
         if status >= 400:
             self._raise(ErrorCode.CHECKOUT_UPSTREAM_ERROR, response, "查询优惠资格")
         return parse_account_check(_json(response), account_id=self.account_id)
@@ -844,7 +1036,8 @@ class ChatGPTClient:
     ) -> CheckoutSession:
         country = country.upper()
         currency = currency_for(country)
-        hosted = str(plan) == "team"
+        # HAR 证实 Team 现在返回 cs_live custom session；旧 redirect 长链只用于历史订单。
+        hosted = False
         campaign_id = str(promo_campaign_id or "").strip()[:120]
         page_url = (
             f"{APP_BASE}/?promo_campaign={quote(campaign_id or 'plus-1-month-free', safe='')}"
@@ -867,14 +1060,27 @@ class ChatGPTClient:
             seat_quantity=seat_quantity,
             price_interval=price_interval,
         )
-        response = self.http.post(
-            f"{APP_BASE}/backend-api/payments/checkout",
-            json=body,
-            headers=self._route_headers("/backend-api/payments/checkout", page_url=page_url),
-            timeout=self.timeout,
-        )
+        path = "/backend-api/payments/checkout"
+        def submit_checkout() -> Any:
+            return self.http.post(
+                f"{APP_BASE}{path}", json=body,
+                headers=self._route_headers(path, page_url=page_url), timeout=self.timeout,
+            )
+
+        response = submit_checkout()
         if int(getattr(response, "status_code", 0) or 0) == 401:
-            raise DomainError(ErrorCode.INVALID_SESSION, "Session 无效或已过期")
+            # Only an explicit authentication rejection permits one retry. Keep
+            # this body/purchase_attempt_id, proxy and browser identity unchanged.
+            logger.info("upstream_auth_retry method=POST path=%s attempt=1", path)
+            if not self.refresh_session():
+                raise self._authentication_error(path)
+            if not self.account_id:
+                self.hydrate()
+            self.prepare_risk(flow="chatgpt_checkout", page_url=page_url, country=country)
+            self._sync_identity_headers()
+            response = submit_checkout()
+            if int(getattr(response, "status_code", 0) or 0) == 401:
+                raise self._authentication_error(path)
         if int(getattr(response, "status_code", 0) or 0) >= 400:
             self._raise(ErrorCode.CHECKOUT_UPSTREAM_ERROR, response, "创建结账")
         payload = _json(response)
@@ -938,11 +1144,29 @@ class ChatGPTClient:
             )
             if taxed is not None:
                 amount, quote_currency = taxed, taxed_currency
+        if not hosted and str(plan) == "team":
+            updated = self._update_team_checkout(
+                session_id,
+                processor_entity=processor,
+                plan_name=_PLAN_NAME.get(str(plan), "chatgptteamplan"),
+                price_interval=price_interval,
+                seat_quantity=seat_quantity,
+                promo_campaign_id=campaign_id,
+                page_url=page,
+            )
+            if updated:
+                refreshed, refreshed_currency = quote_from_payload(
+                    updated.get("checkout_session") or updated,
+                    quote_currency or currency,
+                )
+                if refreshed is not None:
+                    amount, quote_currency = refreshed, refreshed_currency or quote_currency
         customer_session = str(
             payload.get("customer_session_client_secret")
             or payload.get("customerSessionClientSecret")
             or ""
         ).strip()
+        self._merge_cookies()
         return CheckoutSession(
             checkout_session_id=session_id,
             publishable_key=pk,
@@ -958,15 +1182,15 @@ class ChatGPTClient:
             customer_session_client_secret=customer_session,
             checkout_kind="hosted" if hosted else "custom",
             confirm_return_url="" if hosted else confirm_return,
+            refreshed_session=self.export_session(),
         )
 
     def _publishable_key(self) -> str:
-        response = self.http.get(
-            f"{APP_BASE}/backend-api/payments/stripe_client_bootstrap",
-            params={"account_id": self.account_id},
-            headers=self._route_headers("/backend-api/payments/stripe_client_bootstrap"),
-            timeout=self.timeout,
-        )
+        path = "/backend-api/payments/stripe_client_bootstrap"
+        response = self._get_with_session_retry(path, params={"account_id": self.account_id},
+                                                expected_account=self.account_id)
+        if int(getattr(response, "status_code", 0) or 0) == 401:
+            raise self._authentication_error(path)
         if int(getattr(response, "status_code", 0) or 0) >= 400:
             self._raise(ErrorCode.CHECKOUT_UPSTREAM_ERROR, response, "读取 Stripe 公钥")
         payload = _json(response)
@@ -988,6 +1212,7 @@ class ChatGPTClient:
             try:
                 response = self.http.get(
                     f"{APP_BASE}{route}",
+                    params={"supports_business_seat_offer": "true"},
                     headers=self._route_headers(route, page_url=page_url),
                     timeout=self.timeout,
                 )
@@ -1026,6 +1251,51 @@ class ChatGPTClient:
         if int(getattr(response, "status_code", 0) or 0) >= 400:
             return None, currency
         return quote_from_payload(_json(response), currency)
+
+    def _update_team_checkout(
+        self,
+        checkout_session_id: str,
+        *,
+        processor_entity: str,
+        plan_name: str,
+        price_interval: str,
+        seat_quantity: int,
+        promo_campaign_id: str = "",
+        page_url: str = "",
+    ) -> Dict[str, Any]:
+        """HAR: Team custom checkout 在 Stripe init 前后用 checkout/update 固化席位/周期。"""
+        session_id = public_checkout_id(checkout_session_id)
+        if not session_id:
+            return {}
+        seats = clamp_team_seats(seat_quantity)
+        interval = "year" if str(price_interval).lower() == "year" else "month"
+        route = "/backend-api/payments/checkout/update"
+        body: Dict[str, Any] = {
+            "checkout_session_id": session_id,
+            "processor_entity": processor_entity,
+            "plan_name": plan_name,
+            "price_interval": interval,
+            "seat_quantity": seats,
+            "seat_quantities": [
+                {"seat_type": "default", "quantity": seats},
+                {"seat_type": "prolite", "quantity": 0},
+            ],
+            "promo_campaign": str(promo_campaign_id or "").strip() or None,
+        }
+        try:
+            response = self.http.post(
+                f"{APP_BASE}{route}",
+                json=body,
+                headers=self._route_headers(route, page_url=page_url or f"{APP_BASE}/"),
+                timeout=self.timeout,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.info("team_checkout_update_failed session=%s error=%s", session_id[:16], redact_sensitive(str(exc))[:120])
+            return {}
+        if int(getattr(response, "status_code", 0) or 0) >= 400:
+            logger.info("team_checkout_update status=%s session=%s", getattr(response, "status_code", ""), session_id[:16])
+            return {}
+        return _json(response)
 
     def prepare_setup_intent(self) -> tuple[str, str]:
         if not self.account_id:
@@ -1567,6 +1837,68 @@ class ChatGPTClient:
                     return payload
         return {}
 
+    def _team_success_page(self, checkout_session_id: str, *, account_id: str = "", processor_entity: str = "") -> None:
+        """HAR #379: Team 支付成功后浏览器访问 /payments/success-team，触发前端订阅状态刷新。"""
+        session_id = public_checkout_id(checkout_session_id)
+        if not session_id:
+            return
+        route = "/payments/success-team"
+        params = {"stripe_session_id": session_id}
+        if account_id:
+            params["account_id"] = account_id
+        if processor_entity:
+            params["processor_entity"] = processor_entity
+        headers = self._identity_headers()
+        headers.update(
+            {
+                "Referer": f"{APP_BASE}/",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "sec-fetch-dest": "document",
+                "sec-fetch-mode": "navigate",
+                "sec-fetch-site": "same-origin",
+                "upgrade-insecure-requests": "1",
+            }
+        )
+        headers.pop("Content-Type", None)
+        headers.update(self._route_headers(route, page_url=f"{APP_BASE}/"))
+        try:
+            response = self.http.get(f"{APP_BASE}{route}", params=params, headers=headers, timeout=self.timeout)
+        except Exception as exc:  # noqa: BLE001
+            logger.info("team_success_page_failed session=%s error=%s", session_id[:16], redact_sensitive(str(exc))[:120])
+            return
+        status = int(getattr(response, "status_code", 0) or 0)
+        if status >= 400:
+            logger.info("team_success_page status=%s session=%s", status, session_id[:16])
+
+    def exchange_team_workspace(self, workspace_id: str) -> Dict[str, Any]:
+        """HAR #548: 切换到 Team 工作空间账号。"""
+        account = str(workspace_id or "").strip()
+        if not account:
+            return {}
+        route = "/api/auth/session"
+        params = {
+            "exchange_workspace_token": "true",
+            "workspace_id": account,
+            "reason": "setCurrentAccount",
+        }
+        response = self.http.get(
+            f"{APP_BASE}{route}",
+            params=params,
+            headers=self._route_headers(route, page_url=f"{APP_BASE}/"),
+            timeout=self.timeout,
+        )
+        if int(getattr(response, "status_code", 0) or 0) == 401:
+            raise DomainError(ErrorCode.INVALID_SESSION, "切换 Team 工作空间时 Session 已失效")
+        if int(getattr(response, "status_code", 0) or 0) >= 400:
+            self._raise(ErrorCode.SUBSCRIPTION_NOT_ACTIVE, response, "切换 Team 工作空间")
+        payload = _json(response)
+        token = str(payload.get("accessToken") or "").strip()
+        if token:
+            self.access_token = token
+            self.account_id = jwt_account_id(token) or account
+            self._merge_cookies()
+        return payload
+
     def _update_stripe_tax_region(
         self,
         *,
@@ -1789,9 +2121,20 @@ def _json(response: Any) -> Dict[str, Any]:
 
 
 def _account_id(payload: Dict[str, Any]) -> str:
+    if isinstance(payload.get("accounts"), dict):
+        try:
+            item, account_key = _account_check_item(payload)
+        except ValueError:
+            pass
+        else:
+            found = _account_id(item)
+            if found:
+                return found
+            if account_key not in {"default", "data"}:
+                return account_key
     for key in ("account_id", "id"):
         value = payload.get(key)
-        if isinstance(value, str) and value:
+        if isinstance(value, str) and value and not value.startswith("user-"):
             return value
     account = payload.get("account")
     if isinstance(account, dict):
@@ -1838,17 +2181,20 @@ def _taxes_body(
     if processor:
         body["processor_entity"] = processor
     if currency:
-        body["currency"] = currency
+        # 上游按小写币种匹配税费地区；大写会导致地址变更后税额不重算。
+        body["currency"] = str(currency).lower()
     if billing:
         body["billing_country"] = billing.get("country") or ""
         body["billing_name"] = billing.get("name") or ""
         body["billing_address"] = {
             "line1": billing.get("line1") or "",
+            "line2": billing.get("line2") or "",
             "city": billing.get("city") or "",
             "state": billing.get("state") or "",
             "postal_code": billing.get("postal_code") or "",
             "country": billing.get("country") or "",
         }
+        body["checkout_email"] = billing.get("email") or ""
     return body
 
 

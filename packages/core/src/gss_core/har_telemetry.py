@@ -1,16 +1,10 @@
-"""Stripe.js / ChatGPT telemetry replayed on a randomised device.
+"""Sampled Stripe event contracts and partial ChatGPT telemetry support.
 
-The 2026-10-29 capture shows four telemetry surfaces on the payment path:
-
-    m.stripe.com/6      fingerprint registration + mouse-timing beacons
-    r.stripe.com/b      291 batched Elements/SDK events over 88 POSTs
-    /ces/v1/rgstr       ChatGPT (statsig) client register, gzip JSON body
-    /backend-api/sentinel/ping   sentinel keep-alive after each /sentinel/req
-
-This module emits all four with the capture's exact structure, header set,
-ordering and batching.  Device-, session- and account-specific values come from
-:class:`gss_core.har_device.DeviceProfile` (fresh per payment attempt) in
-of the captured machine.
+The 2026-11-14 Plus half-price capture contains 89 Stripe batches and 271
+records, with SDK build 334e88f07c. Runtime bindings use this checkout's known
+values; unavailable historical IDs are omitted. Legacy fingerprint beacons
+are opt-in and disabled for the current reference profile. CES registration
+here does not implement all payment-page events or other captured CES channels.
 """
 from __future__ import annotations
 
@@ -38,18 +32,18 @@ SENTINEL_PING = "https://chatgpt.com/backend-api/sentinel/ping"
 # The statsig key the ChatGPT web client uses.  It is a public client key that
 # ships in the page bundle, not a secret.
 STATSIG_CLIENT_KEY = "client-sYWqzCYMRkUg4DqqiZcR5DGTNl2iD7zNJY0HoeDLzxR"
-STATSIG_SDK_VERSION = "3.35.1"
+STATSIG_SDK_VERSION = "4.0.0"
 STATSIG_SDK_TYPE = "javascript-client-react"
 
 # HAR entry numbers of the r.stripe.com/b POSTs; the flow flushes "everything
 # up to this point in the capture" after the matching business step.
-PHASE_ELEMENTS = 98
-PHASE_CAPTCHA = 160
-PHASE_CARD_ENTRY = 215
-PHASE_TAXES = 266
-PHASE_TAX_ID = 293
-PHASE_TOKEN = 329
-PHASE_CONFIRM = 343
+PHASE_ELEMENTS = 63
+PHASE_CAPTCHA = 181
+PHASE_CARD_ENTRY = 233
+PHASE_TAXES = 238
+PHASE_TAX_ID = 258
+PHASE_TOKEN = 287
+PHASE_CONFIRM = 297
 
 
 def _catalog() -> Dict[str, Any]:
@@ -70,6 +64,25 @@ def _seg(n: int = 32) -> str:
     return base64.urlsafe_b64encode(secrets.token_bytes(n)).rstrip(b"=").decode()
 
 
+def session_actor(access_token: str) -> Dict[str, str]:
+    """Read identity claims for telemetry; this does not authenticate a token."""
+    parts = str(access_token or "").split(".")
+    if len(parts) < 2:
+        return {}
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+    except (ValueError, TypeError, UnicodeError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    auth = payload.get("https://api.openai.com/auth")
+    profile = payload.get("https://api.openai.com/profile")
+    auth = auth if isinstance(auth, dict) else {}
+    profile = profile if isinstance(profile, dict) else {}
+    values = {"user_id": auth.get("chatgpt_user_id") or auth.get("user_id"), "email": profile.get("email")}
+    return {key: value.strip() for key, value in values.items() if isinstance(value, str) and value.strip()}
+
+
 @dataclass
 class TelemetryContext:
     """Values the event catalog needs from the live checkout."""
@@ -86,13 +99,15 @@ class TelemetryContext:
     hcaptcha_token: str = ""
     page_url: str = "https://chatgpt.com/"
     started_at: float = field(default_factory=time.time)
+    actor: Dict[str, str] = field(default_factory=dict, repr=False)
 
 
 class StripeTelemetry:
     """Fingerprint beacons + the batched r.stripe.com/b event stream."""
 
-    def __init__(self, http: Any, ctx: TelemetryContext) -> None:
+    def __init__(self, http: Any, ctx: TelemetryContext, *, legacy_fingerprints: bool = False) -> None:
         self.http = http
+        self.legacy_fingerprints = legacy_fingerprints
         self.ctx = ctx
         self.device = ctx.device
         self._cursor = 0
@@ -196,7 +211,9 @@ class StripeTelemetry:
         return payload
 
     def register(self) -> None:
-        """The four beacons the capture sends while Elements boots."""
+        """Optional compatibility for the 10/29 beacon profile."""
+        if not self.legacy_fingerprints:
+            return
         self._post_fingerprint(self._fingerprint_body(with_signals=False, with_ids=True))
         self._post_fingerprint(self._fingerprint_body(with_signals=True, with_ids=True))
         self._post_fingerprint(self._mouse_body("mouse-timings-10-v2", []))
@@ -215,7 +232,9 @@ class StripeTelemetry:
         self.device.sid = self.sid
 
     def beat(self, times: int = 2) -> None:
-        """Post-payment beacons (capture: entries 351 and 372)."""
+        """Optional post-payment beacons for the historical profile."""
+        if not self.legacy_fingerprints:
+            return
         for _ in range(max(1, times)):
             self._post_fingerprint(self._fingerprint_body(with_signals=False, with_ids=True))
         self._adopt_server_ids()
@@ -223,14 +242,14 @@ class StripeTelemetry:
     # ── js.stripe.com / m.stripe.network asset loads ───────────────
     ASSETS = (
         ("https://js.stripe.com/basil/stripe.js", "https://chatgpt.com/"),
-        ("https://js.stripe.com/v3/controller-with-preconnect-9a777715ca4969506d9d7a6674dae5b6.html",
+        ("https://js.stripe.com/v3/controller-with-preconnect-aaa82383600f40249fd1931c20e2df23.html",
          "https://chatgpt.com/"),
-        ("https://js.stripe.com/v3/fingerprinted/js/shared-690527f8d3c420a8fcc6f1886cb6306e.js",
-         "https://js.stripe.com/v3/controller-with-preconnect-9a777715ca4969506d9d7a6674dae5b6.html"),
-        ("https://js.stripe.com/v3/hcaptcha-invisible-958211fd0bbfc01588e6b70f4697cd72.html",
+        ("https://js.stripe.com/v3/fingerprinted/js/shared-7aaeb02320f7b259f99fcb22c093f0f5.js",
+         "https://js.stripe.com/v3/controller-with-preconnect-aaa82383600f40249fd1931c20e2df23.html"),
+        ("https://js.stripe.com/v3/hcaptcha-invisible-cd8f1521e69d2758c2c76ef4dad27aab.html",
          "https://js.stripe.com/"),
         ("https://m.stripe.network/inner.html", "https://js.stripe.com/"),
-        ("https://m.stripe.network/out-4.5.45.js", "https://m.stripe.network/inner.html"),
+        ("https://js.stripe.com/v3/m-outer-0edadf75b42c6ef7240c043f3272f3f9.html", "https://chatgpt.com/"),
     )
 
     def warm_assets(self) -> None:
@@ -276,7 +295,6 @@ class StripeTelemetry:
             "{{event_id}}": str(uuid.uuid4()),
             "{{uuid}}": str(uuid.uuid4()),
             "{{hex32}}": _hex(16),
-            "{{stripe_id}}": f"pi_{_alnum(24)}",
             "{{key}}": c.key,
             "{{stripe_js_id}}": d.stripe_js_id,
             "{{elements_session_id}}": d.elements_session_id,
@@ -291,13 +309,14 @@ class StripeTelemetry:
             "{{email}}": c.email,
             "{{hcaptcha_token}}": c.hcaptcha_token,
             "{{os}}": d.os_label,
-            "{{browser}}": "Chrome",
+            "{{browser}}": d.browser_family,
             "{{version}}": d._js_hash(),
             "{{timezone}}": d.timezone,
             "{{frame_w}}": str(d.screen_w),
             "{{frame_h}}": str(d.avail_h),
             "{{rtt}}": str(d.rtt),
             "{{downlink}}": str(d.downlink),
+            "{{locale}}": d.locale,
             "{{currency}}": c.currency.lower(),
             "{{amount}}": str(c.amount),
             "{{country}}": c.country,
@@ -316,9 +335,10 @@ class StripeTelemetry:
                 out[key] = filled
             return out
         if isinstance(value, list):
-            return [self._materialise(item, tokens) for item in value]
+            filled = [self._materialise(item, tokens) for item in value]
+            return [item for item in filled if item is not _DROP]
         if isinstance(value, str):
-            if value == "{{scrubbed}}":
+            if value in {"{{scrubbed}}", "{{stripe_id}}"}:
                 return _DROP
             if value == "{{created}}":
                 return int(tokens["{{created}}"])
@@ -341,6 +361,8 @@ class StripeTelemetry:
         while self._cursor < len(sequence) and sequence[self._cursor]["post"] == post:
             item = sequence[self._cursor]
             event = dict(defaults)
+            for key in item.get("omit", []):
+                event.pop(key, None)
             event.update(item["params"])
             event["event_name"] = item["name"]
             events.append(event)
@@ -384,13 +406,29 @@ class StripeTelemetry:
         return self.emit_through(10 ** 9)
 
     # ── ChatGPT statsig register ───────────────────────────────────
+    def _ces_user(self) -> Dict[str, Any]:
+        c = self.ctx
+        device_id = c.device_id or c.device.guid
+        ids = {"WebAnonymousCookieID": device_id, "stableID": device_id,
+               "DeviceId": device_id, "source_surface_stable_id": device_id}
+        custom = {"client_type": "web", "brand_name": "codex",
+                  "codex_window_type": "browser", "codex_build_flavor": "prod"}
+        if c.account_id:
+            ids.update(account_id=c.account_id, workspace_id=c.account_id)
+            custom.update(account_id=c.account_id, auth_status="logged_in", auth_method="chatgpt")
+        user = {"customIDs": ids, "userAgent": c.device.ua, "locale": c.device.locale,
+                "custom": custom, "statsigEnvironment": {"tier": "production"}}
+        if c.actor.get("user_id"):
+            user["userID"] = c.actor["user_id"]
+        if c.actor.get("email"):
+            user["email"] = c.actor["email"]
+        return user
+
     def ces_register(self, http: Any = None, auth_headers: Optional[Dict[str, str]] = None) -> None:
         c = self.ctx
         now_ms = int(time.time() * 1000)
         session_id = str(uuid.uuid4())
-        user_id = f"user-{_alnum(24)}"
         device_id = c.device_id or c.device.guid
-        account_id = c.account_id or device_id
         payload = {
             "events": [{
                 "eventName": "__protobuf_structured_event__",
@@ -411,43 +449,7 @@ class StripeTelemetry:
                         },
                     },
                 },
-                "user": {
-                    "userID": user_id,
-                    "customIDs": {
-                        "ads_segment_id": str(random.randint(1000, 9999)),
-                        "WebAnonymousCookieID": device_id,
-                        "account_id": account_id,
-                        "workspace_id": account_id,
-                        "stableID": device_id,
-                        "DeviceId": device_id,
-                        "source_surface_stable_id": device_id,
-                    },
-                    "email": c.email,
-                    "userAgent": c.device.ua,
-                    "country": c.country,
-                    "locale": c.device.locale,
-                    "appVersion": f"26.{random.randint(1000, 1100)}.{random.randint(90000, 99999)}",
-                    "custom": {
-                        "ads_segment_id": random.randint(1000, 9999),
-                        "client_type": "web",
-                        "is_fedramp_compliant_workspace": False,
-                        "account_id": account_id,
-                        "is_paid": False,
-                        "is_openai_internal": False,
-                        "plan_type": "free",
-                        "brand_name": "codex",
-                        "desktop_app_beta_enabled": False,
-                        "data_residency": "no_constraint",
-                        "auth_status": "logged_in",
-                        "auth_method": "chatgpt",
-                        "systemName": "web",
-                        "compute_residency": "no_constraint",
-                        "codex_window_type": "browser",
-                        "codex_build_flavor": "prod",
-                        "is_test_user": False,
-                    },
-                    "statsigEnvironment": {"tier": "production"},
-                },
+                "user": self._ces_user(),
                 "time": now_ms,
                 "statsigMetadata": {"currentPage": c.page_url},
             }],

@@ -1,10 +1,10 @@
 """Extract the Stripe JS telemetry event stream from a HAR into a template catalog.
 
-The 2026-10-29 Plus capture contains 88 `r.stripe.com/b` posts carrying 291
-events.  This script keeps the exact event order and parameter shape, but
-replaces every captured device / session / credential value with a `{{token}}`
-placeholder so the runtime can re-materialise the stream on a freshly
-randomised device, so the captured one is never replayed.
+Extract the selected capture's event order and field presence, including fields
+absent from the first event. Known ephemeral values become runtime bindings;
+credential-shaped values are removed. The runtime uses the current checkout's
+identity and drops historical identifiers with no live binding. This catalog
+records a schema sample; it does not establish that browser UI actions occurred.
 
 Usage:
     python scripts/har_extract_stripe_events.py /path/to/1029pluschatgpt.com.har \
@@ -29,6 +29,7 @@ HEX32_RE = re.compile(r"^[0-9a-f]{32}$", re.I)
 KEY_TOKENS = {
     "created": "{{created}}",
     "event_id": "{{event_id}}",
+    "requestId": "{{scrubbed}}",
     "stripe_js_id": "{{stripe_js_id}}",
     "key": "{{key}}",
     "public_key": "{{key}}",
@@ -61,12 +62,16 @@ KEY_TOKENS = {
     "currency": "{{currency}}",
     "amount": "{{amount}}",
     "country": "{{country}}",
+    "options-amount": "{{amount}}",
+    "options-currency": "{{currency}}",
+    "options-locale": "{{locale}}",
+    "options-country": "{{country}}",
 }
 
 # Values that must never survive extraction even under an unknown key.
 SENSITIVE_KEY_RE = re.compile(
     r"(email|secret|token|cookie|card|iban|phone|address|postal|user_agent|userAgent|"
-    r"billing_name|cardholder|full_name|first_name|last_name|account_holder)",
+    r"billing_name|cardholder|full_name|first_name|last_name|account_holder|ekey)",
     re.I,
 )
 
@@ -76,6 +81,10 @@ def _scrub(value, key: str = ""):
         return {k: _scrub(v, k) for k, v in value.items()}
     if isinstance(value, list):
         return [_scrub(v, key) for v in value]
+    # A numeric event-schema version (rum.stripejs uses "3") is not a
+    # Stripe.js build identifier and must survive template extraction.
+    if key == "version" and (isinstance(value, int) or isinstance(value, str) and value.isdecimal()):
+        return value
     token = KEY_TOKENS.get(key)
     if token:
         return token
@@ -91,6 +100,8 @@ def _scrub(value, key: str = ""):
         return "{{stripe_id}}"
     if value.startswith("P1_"):
         return "{{hcaptcha_token}}"
+    if re.search(r"eyJ[A-Za-z0-9_-]{20,}\\.|_secret_|[A-Za-z0-9_.+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", value):
+        return "{{scrubbed}}"
     return value
 
 
@@ -102,6 +113,8 @@ def main(har_path: str, out_path: str) -> None:
 
     sequence = []
     defaults = None
+    builds = Counter()
+    captured_sensitive = set()
     for index, entry in enumerate(entries, 1):
         request = entry.get("request") or {}
         if "r.stripe.com" not in (request.get("url") or ""):
@@ -111,18 +124,28 @@ def main(har_path: str, out_path: str) -> None:
         events = json.loads(fields.get("events") or "[]")
         num_requests = int(fields.get("num_requests") or 0)
         for event in events:
+            version = event.get("version")
+            if isinstance(version, str) and re.fullmatch(r"[0-9a-f]{10}", version):
+                builds[version] += 1
+            for key, value in event.items():
+                if isinstance(value, str) and len(value) >= 12 and SENSITIVE_KEY_RE.search(key) and key not in {"paymentUserAgent", "payment_user_agent"}:
+                    captured_sensitive.add(value)
             template = _scrub(event)
             if defaults is None:
                 defaults = dict(template)
             diff = {k: v for k, v in template.items()
                     if defaults.get(k) != v and k != "event_name"}
+            missing = sorted(set(defaults) - set(template) - {"event_name"})
             sequence.append({"name": template.get("event_name"), "post": index,
-                             "num_requests": num_requests, "params": diff})
+                             "num_requests": num_requests, "params": diff, "omit": missing})
 
     names = Counter(item["name"] for item in sequence)
+    if len(builds) != 1:
+        raise ValueError("Capture must identify one Stripe.js build")
     catalog = {
         "source": {
             "har_sha256": digest,
+            "stripe_js_build": next(iter(builds)),
             "har_entries": len(entries),
             "stripe_event_posts": sum(
                 1 for e in entries if "r.stripe.com" in ((e.get("request") or {}).get("url") or "")
@@ -135,7 +158,10 @@ def main(har_path: str, out_path: str) -> None:
         "defaults": defaults or {},
         "sequence": sequence,
     }
-    Path(out_path).write_text(json.dumps(catalog, separators=(",", ":"), ensure_ascii=False) + "\n")
+    encoded = json.dumps(catalog, separators=(",", ":"), ensure_ascii=False) + "\n"
+    if any(value in encoded for value in captured_sensitive):
+        raise ValueError("A captured sensitive value survived extraction")
+    Path(out_path).write_text(encoded)
     print(f"wrote {out_path}: {len(sequence)} events, {len(names)} unique, "
           f"{Path(out_path).stat().st_size} bytes")
 

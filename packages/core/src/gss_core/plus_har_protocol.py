@@ -1,38 +1,18 @@
-"""HAR-faithful pure-protocol Plus checkout + payment.
+"""Plus protocol checkout and payment using the 2026-11-14 half-price contract.
 
-Every request in this module maps 1:1 to an entry of the 2026-10-29 capture
-(`1029pluschatgpt.com.har`, SHA-256
-`230330059dc8633c73ed695440ceb7019e7ef03be3fa419e36e7005bdb4e9e38`):
+Reference SHA-256: 72aa07e9b852c311a85f41114859ef68d69647da748d965f5225978a698f2bf8.
+Original 1-based record anchors:
+    21 checkout create, 27 checkout read, 50 initial Elements,
+    64/81/103 consumer lookup, 182 card metadata, 234 taxes,
+    239 refreshed Elements, 243 tax ID, 259 confirmation token,
+    288 ChatGPT confirm, 290 PaymentIntent confirm,
+    298 complete/paid, 303 subscription ACK, 457 Plus entitlement.
 
-    #35   POST /backend-api/payments/checkout                    create custom checkout
-    #40   GET  /backend-api/payments/checkout/{processor}/{id}   read checkout context
-    #65   GET  /v1/elements/sessions                             Elements boot (amount A)
-    #83+  POST /r.stripe.com/b                                   SDK event batches
-    #89   POST /v1/consumers/sessions/lookup                     payment element surface
-    #98   POST /v1/consumers/sessions/lookup                     link surface
-    #139  POST /m.stripe.com/6                                   fingerprint v2:1
-    #146  POST /v1/consumers/sessions/lookup                     elements controller
-    #184  POST /m.stripe.com/6                                   fingerprint v2:2
-    #186  POST /m.stripe.com/6                                   mouse-timings-10-v2
-    #210  POST /m.stripe.com/6                                   mouse-timings-10
-    #215  GET  /edge-internal/card-metadata                      BIN lookup
-    #267  POST /backend-api/payments/checkout/taxes             billing/tax quote
-    #272  GET  /v1/elements/sessions                             Elements boot (amount B)
-    #276  POST /backend-api/payments/checkout/update_tax_id     tax id = null
-    #294  POST /v1/confirmation_tokens                           inline card + radar token
-    #317  POST /backend-api/sentinel/req                         flow checkout_session_approval
-    #328  POST /backend-api/sentinel/req                         flow chatgpt_checkout
-    #330  POST /backend-api/payments/checkout/confirm            4-field confirm
-    #331  POST /backend-api/sentinel/req                         flow checkout_session_approval
-    #332  POST /v1/payment_intents/{id}/confirm                  ctoken + return_url
-    #342  GET  /backend-api/payments/checkout/{processor}/{id}   complete/paid
-    #350  POST /backend-api/payments/checkout_session            subscription ack
-    #482  GET  /backend-api/subscriptions                        entitlement check
-
-The capture's device (macOS / Chrome 156 / Asia/Tokyo / one guid-muid-sid set)
-is replaced by a fresh :class:`~gss_core.har_device.DeviceProfile` per attempt;
-telemetry comes from :mod:`gss_core.har_telemetry`, which replays the captured
-event catalogue on that new device.
+The live session supplies browser identity. Ephemeral IDs and credentials come
+from this checkout; historical security tokens are not replayed. Zero-total
+SetupIntent behavior is retained separately from this nonzero reference case.
+The event catalog describes sampled field structure, not proof of browser UI
+execution or complete coverage of the ChatGPT CES event channels.
 """
 from __future__ import annotations
 
@@ -43,6 +23,7 @@ import re
 import time
 import uuid
 from decimal import Decimal
+from threading import RLock
 from typing import Any, Dict, Optional
 from urllib.parse import urlencode, urlsplit
 
@@ -72,10 +53,13 @@ from gss_core.har_telemetry import (
     StripeTelemetry,
     TelemetryContext,
     sentinel_ping,
+    session_actor,
 )
 from gss_core.saved_cards import restore_account
-from gss_core.saved_card_protocol import _factor, _stripe_error, outcome
+from gss_core.session_token import canonical_session_cookies
+from gss_core.saved_card_protocol import _factor, _minor, _stripe_error, outcome
 from gss_core.stripe_protocol import PaymentOutcome
+from gss_core.checkout_telemetry import CheckoutTelemetry, ObservedSession, curl_timing_infos
 
 logger = logging.getLogger("gss.plus_har")
 
@@ -99,6 +83,14 @@ def _env_flag(name: str, default: bool) -> bool:
     return raw.strip().lower() not in {"0", "false", "off", "no"}
 
 
+def har_recovery_stage(context: Dict[str, Any]) -> str:
+    if any(context.get(key) for key in ("app_confirmation_started", "stripe_confirmation_started", "intent_id")):
+        return "payment"
+    if context.get("token_started") or context.get("confirmation_token"):
+        return "setup"
+    return "checkout"
+
+
 class PlusHarProtocol:
     """One pure-HTTP payment attempt that mirrors the captured browser flow."""
 
@@ -120,6 +112,7 @@ class PlusHarProtocol:
         country: str = "",
         plan: str = "plus",
         account_id: str = "",
+        device_key: str = "",
         checkout_id: str = "",
         processor: str = "",
         confirm_return_url: str = "",
@@ -128,6 +121,7 @@ class PlusHarProtocol:
         telemetry: Optional[str] = None,
         client: Optional[ChatGPTClient] = None,
         read_only: bool = False,
+        operation_context: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.session = session or ""
         self.checkout_url = checkout_url or ""
@@ -153,8 +147,13 @@ class PlusHarProtocol:
         self.confirm_return_url = confirm_return_url or ""
         self.is_stripe_custom = self.checkout_id.startswith("cs_")
 
-        if device is None and account_id:
-            device = device_for_account(account_id, self.country)
+        identity_client = client
+        if identity_client is None and self.session:
+            identity_client = ChatGPTClient.from_raw_session(self.session, proxy=self.proxy)
+        # Use the recorded session device even on the direct protocol entry point.
+        key = str(device_key or getattr(identity_client, "device_id", "") or account_id or "")
+        if device is None and key:
+            device = device_for_account(key, self.country)
         self.device = device or DeviceProfile.random(country=self.country)
         if isinstance(profile, dict) and profile.get("os_key"):
             # Only a full har_device dict restores an identity; the legacy
@@ -162,6 +161,11 @@ class PlusHarProtocol:
             merged = dict(self.device.to_dict())
             merged.update({k: v for k, v in profile.items() if k in merged})
             self.device = DeviceProfile.from_dict(merged)
+        self.device = self.device.with_session_fingerprint(
+            getattr(identity_client, "fingerprint", {}) or {})
+        self._browser_identity = self.device.browser_identity()
+        if isinstance(identity_client, ChatGPTClient):
+            identity_client.use_browser_defaults(self._browser_identity)
 
         self.mode = (telemetry or os.environ.get("GSS_HAR_TELEMETRY", "full")).lower()
         self.read_only = bool(read_only)
@@ -174,11 +178,15 @@ class PlusHarProtocol:
         self._sink = _capture_sink()
         self.telemetry: Optional[StripeTelemetry] = None
         self.t0 = time.time()
+        self.runtime = CheckoutTelemetry(self.checkout_id)
+        self._phase_start_ns = time.perf_counter_ns()
         self.amount_minor = 0
-        # 用户在页面上确认过的金额（order 金额）；税后高于它就要停下来重新确认。
-        self.expected_amount_minor = 0
+        self.amount_verified = False
+        # Zero is a confirmed free quote; None means no confirmed quote yet.
+        self.expected_amount_minor: Optional[int] = None
         self.customer_id = ""
         self.elements_session_id = ""
+        self.custom_payment_method_ids = []
         self.passive_captcha: Dict[str, str] = {}
         self.ctoken = ""
         self._radar_cached = ""
@@ -187,6 +195,39 @@ class PlusHarProtocol:
         self.intent_secret = ""
         self.last_error: Dict[str, str] = {}
         self.raw: Dict[str, Any] = {}
+        self._operations = operation_context if operation_context is not None else {}
+        self._write_lock = self._operations.setdefault("har_write_lock", RLock())
+
+    def _checkpoint(self) -> None:
+        """Save recovery facts in the live order context before the next write."""
+        self._operations["har_stage"] = self.stage
+        self._operations["har_device"] = self.device.to_dict()
+        if self.amount_verified:
+            self._operations.update(amount_minor=self.amount_minor, currency=self.currency,
+                amount=Decimal(self.amount_minor) / _factor(self.currency), quoted=True)
+        if self.ctoken:
+            self._operations["confirmation_token"] = self.ctoken
+        if self.intent_id:
+            self._operations.update(intent_id=self.intent_id, intent_secret=self.intent_secret)
+        if self.confirm_return_url:
+            self._operations["intent_return_url"] = self.confirm_return_url
+
+    def _begin_write(self, marker: str) -> bool:
+        with self._write_lock:
+            if self._operations.get(marker):
+                return False
+            self._checkpoint()
+            self._operations["har_write_tracking"] = 1
+            self._operations[marker] = True
+            return True
+
+    def _remember_result(self, result: PaymentOutcome) -> None:
+        payload = outcome_from_payment(result, stage=self.stage)
+        self._operations["har_last_result"] = payload
+        if result.intent_status:
+            self._operations["har_intent_status"] = result.intent_status
+        if result.state in {"card_declined", "request_rejected", "integration_error"}:
+            self._operations["har_terminal_result"] = payload
 
     # ── lifecycle ──────────────────────────────────────────────────
     def close(self) -> None:
@@ -233,16 +274,18 @@ class PlusHarProtocol:
             return self._web
         from curl_cffi.requests import Session as CurlSession
 
-        session = CurlSession(impersonate=self.device.impersonate)
+        session = CurlSession(impersonate=self.device.impersonate, default_headers=False,
+                              curl_infos=curl_timing_infos())
         if hasattr(session, "trust_env"):
             session.trust_env = False
         if self.proxy:
             session.proxies = {"http": self.proxy, "https": self.proxy}
         session.headers.clear()
         session.headers.update(self.device.web_headers(referer="https://chatgpt.com/"))
-        cookies = dict(getattr(self.client, "extra_cookies", {}) or {})
-        if getattr(self.client, "session_token", ""):
-            cookies.setdefault("__Secure-next-auth.session-token", self.client.session_token)
+        cookies = canonical_session_cookies(
+            dict(getattr(self.client, "extra_cookies", {}) or {}),
+            str(getattr(self.client, "session_token", "") or ""),
+        )
         if getattr(self.client, "device_id", ""):
             cookies["oai-did"] = self.client.device_id
         cookies.setdefault("g_state", g_state_cookie(self.device))
@@ -253,21 +296,24 @@ class PlusHarProtocol:
                 session.cookies.set(str(name), str(value), domain="chatgpt.com")
             except Exception:  # noqa: BLE001
                 continue
-        self._web = _RecordingSession(session, self._sink, "web") if self._sink else session
+        recorded = _RecordingSession(session, self._sink, "web") if self._sink else session
+        self._web = ObservedSession(recorded, self.runtime) if self.mode != "off" else recorded
         return self._web
 
     def _browser_session(self, headers: Dict[str, str]) -> Any:
         """curl_cffi session so api.stripe.com sees the same TLS as chatgpt.com."""
         from curl_cffi.requests import Session as CurlSession
 
-        session = CurlSession(impersonate=self.device.impersonate, timeout=self.timeout)
+        session = CurlSession(impersonate=self.device.impersonate, timeout=self.timeout, default_headers=False,
+                              curl_infos=curl_timing_infos())
         if hasattr(session, "trust_env"):
             session.trust_env = False
         if self.proxy:
             session.proxies = {"http": self.proxy, "https": self.proxy}
         session.headers.clear()
         session.headers.update(headers)
-        return _RecordingSession(session, self._sink, "stripe") if self._sink else session
+        recorded = _RecordingSession(session, self._sink, "stripe") if self._sink else session
+        return ObservedSession(recorded, self.runtime) if self.mode != "off" else recorded
 
     def _stripe_session(self) -> Any:
         if self._stripe is None:
@@ -322,8 +368,8 @@ class PlusHarProtocol:
         if self.client is None:
             self.client = ChatGPTClient.from_raw_session(self.session, proxy=self.proxy)
             self.client.timeout = self.timeout
-            self.client.language = self.device.locale
-            self.client.timezone = self.device.timezone
+            self.client.use_browser_defaults(self._browser_identity)
+            self.device = self.device.with_session_fingerprint(self.client.fingerprint)
             try:
                 restore_account(self.client, self.expected_account)
             except DomainError:
@@ -333,8 +379,17 @@ class PlusHarProtocol:
                                   f"读取账号失败：{redact_sensitive(str(exc))[:120]}") from exc
         if not self.client.account_id and self.expected_account:
             self.client.account_id = self.expected_account
+        if isinstance(self.client, ChatGPTClient):
+            self.client.use_browser_defaults(self.device.browser_identity())
+        identity = getattr(self.client, "fingerprint", {}) or {}
+        self.device = self.device.with_session_fingerprint(identity)
         self.client.language = self.device.locale
         self.client.timezone = self.device.timezone
+        # Refresh cached default headers after restoring recorded browser metadata.
+        for handle in (getattr(self.client, "_http", None), getattr(self.client, "_stripe_http", None)):
+            if handle is not None:
+                handle.headers.update({"User-Agent": self.device.ua,
+                                       "Accept-Language": self.device.accept_language()})
 
         self.telemetry = StripeTelemetry(self._m_session(), TelemetryContext(
             device=self.device,
@@ -347,6 +402,7 @@ class PlusHarProtocol:
             country=self.country,
             page_url="https://chatgpt.com/",
             started_at=self.t0,
+            actor=session_actor(self.client.access_token),
         ))
         budget = float(os.environ.get("GSS_HAR_TELEMETRY_BUDGET", "120") or 0)
         if budget > 0 and hasattr(self.telemetry, "deadline"):
@@ -363,10 +419,11 @@ class PlusHarProtocol:
     def _prelude(self) -> None:
         if self.mode == "off":
             return
-        try:
-            self.telemetry.ces_register(self._web_session(), self._web_headers())
-        except Exception:  # noqa: BLE001
-            pass
+        self.runtime.configure(checkout_id=self.checkout_id, processor=self.processor, identity={
+            **session_actor(self.client.access_token), "account_id": self.client.account_id,
+            "device_id": self.client.device_id, "ua": self.device.ua, "locale": self.device.locale,
+        })
+        # Actual UI events are queued by the frontend; no synthetic viewport event.
 
     # ── 1. checkout create / read ──────────────────────────────────
     def _create_checkout(self) -> Dict[str, Any]:
@@ -420,6 +477,10 @@ class PlusHarProtocol:
             self.cuss_secret = str(payload["customer_session_client_secret"])
         if payload.get("confirm_return_url"):
             self.confirm_return_url = str(payload["confirm_return_url"])
+        self.custom_payment_method_ids = [
+            str(item["id"]) for item in (payload.get("custom_payment_methods") or [])
+            if isinstance(item, dict) and re.fullmatch(r"cpmt_[A-Za-z0-9_]+", str(item.get("id") or ""))
+        ]
         self.raw["checkout"] = payload
         return payload
 
@@ -455,6 +516,13 @@ class PlusHarProtocol:
         }
         if self.cuss_secret:
             params["customer_session_client_secret"] = self.cuss_secret
+        if self.elements_session_id:
+            # Preserve the Elements session when refreshing its taxed amount.
+            params["session_id"] = self.elements_session_id
+            params.pop("currency", None)
+        else:
+            for index, method_id in enumerate(self.custom_payment_method_ids):
+                params[f"custom_payment_methods[{index}]"] = method_id
         return params
 
     def _elements_session(self) -> None:
@@ -569,6 +637,9 @@ class PlusHarProtocol:
         if session.get("publishable_key"):
             self.publishable_key = str(session["publishable_key"])
         self.amount_minor = self._total_minor(session or payload)
+        self.amount_verified = True
+        if self.telemetry is not None:
+            self.telemetry.ctx.amount = self.amount_minor
         self.raw["taxes"] = payload
         logger.info("plus_har_taxes total=%s %s", self.amount_minor, self.currency)
 
@@ -597,32 +668,16 @@ class PlusHarProtocol:
             "proxy": self._solver_proxy(),
             "ua": self.device.ua,
             "platform": self.device.platform,
-            # The solver's CDP override must carry the same UA-CH identity as the
-            # payment attempt, or hCaptcha sees two different browsers.
-            "meta": {
-                "brands": [
-                    {"brand": "Google Chrome", "version": self.device.chrome_major},
-                    {"brand": "Chromium", "version": self.device.chrome_major},
-                    {"brand": "Not=A?Brand", "version": "24"},
-                ],
-                "fullVersionList": [
-                    {"brand": "Google Chrome", "version": self.device.chrome_build},
-                    {"brand": "Chromium", "version": self.device.chrome_build},
-                    {"brand": "Not=A?Brand", "version": "24.0.0.0"},
-                ],
-                "fullVersion": self.device.chrome_build,
-                "platform": (self.device.ch_platform or "").strip('"') or self.device.os_label,
-                "platformVersion": self.device.ch_platform_version or "6.8.0",
-                "architecture": (self.device.ch_arch or "").strip('"') or "x86",
-                "model": "",
-                "mobile": False,
-                "bitness": (self.device.ch_bitness or "").strip('"') or "64",
-                "wow64": False,
-            },
+            "client_hints": self.device.client_hint_headers(),
+            "languages": [value for value in self.device.languages.split(",") if value],
             "platform_label": self.device.os_label,
             "screen_w": self.device.screen_w,
             "screen_h": self.device.screen_h,
             "avail_h": self.device.avail_h,
+            "dpr": self.device.dpr,
+            "viewport_w": (getattr(self.client, "fingerprint", {}) or {}).get("viewport_w"),
+            "viewport_h": (getattr(self.client, "fingerprint", {}) or {}).get("viewport_h"),
+            "accept_language": self.device.accept_language(),
             "cores": self.device.cores,
             "locale": self.device.locale,
             "timezone": self.device.timezone,
@@ -652,10 +707,13 @@ class PlusHarProtocol:
             return "socks5://" + proxy[len("socks5h://"):]
         return proxy
 
-    def _confirmation_token(self) -> str:
+    def _confirmation_token_form(self) -> Dict[str, Any]:
+        """confirmation_tokens 表单，字段对齐 2026-11-14 抓包。"""
         b = self.billing
-        radar = self._radar_token()
         time_on_page = int((time.time() - self.t0) * 1000)
+        # 抓包：真实扣款走 always 且带 linkSignup；应付 0 元走 SetupIntent，
+        # 只有 limited 且不带 linkSignup。
+        paid = bool(self.amount_minor and self.amount_minor > 0)
         form: Dict[str, Any] = {
             "payment_method_data[billing_details][email]": self.email,
             "payment_method_data[billing_details][address][line1]": str(b.get("line1") or ""),
@@ -666,7 +724,7 @@ class PlusHarProtocol:
             "payment_method_data[billing_details][address][state]": str(b.get("state") or ""),
             "payment_method_data[billing_details][name]": str(b.get("name") or ""),
             "payment_method_data[billing_details][phone]": str(b.get("phone") or ""),
-            "payment_method_data[allow_redisplay]": "always",
+            "payment_method_data[allow_redisplay]": "always" if paid else "limited",
             "payment_method_data[type]": "card",
             "payment_method_data[card][number]": str(self.card.get("number") or ""),
             "payment_method_data[card][cvc]": str(self.card.get("cvc") or ""),
@@ -676,15 +734,16 @@ class PlusHarProtocol:
             "payment_method_data[payment_user_agent]": self.device.payment_user_agent(),
             "payment_method_data[referrer]": "https://chatgpt.com",
             "payment_method_data[time_on_page]": str(time_on_page),
-            "payment_method_data[guid]": self.device.guid,
-            "payment_method_data[muid]": self.device.muid,
-            "payment_method_data[sid]": self.device.sid,
+            # 新版 Stripe.js 已不再上报遗留指纹，抓包里固定为 NA。
+            "payment_method_data[guid]": "NA",
+            "payment_method_data[muid]": "NA",
+            "payment_method_data[sid]": "NA",
             "setup_future_usage": "off_session",
             "set_as_default_payment_method": "false",
             "client_context[currency]": self.currency.lower(),
             "client_context[mode]": "subscription",
-            "client_context[payment_method_types][0]": "card",
-            "client_context[payment_method_types][1]": "link",
+            "client_context[payment_method_types][0]": "link",
+            "client_context[payment_method_types][1]": "card",
             "client_attribution_metadata[client_session_id]": self.device.stripe_js_id,
             "client_attribution_metadata[merchant_integration_source]": "elements",
             "client_attribution_metadata[merchant_integration_subtype]": "payment-element",
@@ -696,7 +755,9 @@ class PlusHarProtocol:
             "key": self.publishable_key,
             "_stripe_version": STRIPE_API_VERSION,
         }
-        for index, name in enumerate(_ADDITIONAL_ELEMENTS):
+        elements = _ADDITIONAL_ELEMENTS if paid else [
+            name for name in _ADDITIONAL_ELEMENTS if name != "linkSignup"]
+        for index, name in enumerate(elements):
             form[f"client_attribution_metadata[merchant_integration_additional_elements][{index}]"] = name
             form[f"payment_method_data[client_attribution_metadata][merchant_integration_additional_elements][{index}]"] = name
         for key, value in _ATTRIBUTION.items():
@@ -708,10 +769,20 @@ class PlusHarProtocol:
             self.device.elements_session_config_id)
         if self.customer_id:
             form["client_context[customer]"] = self.customer_id
+        radar = self._radar_token()
         if radar:
             form["payment_method_data[radar_options][hcaptcha_token]"] = radar
             if self.telemetry is not None:
                 self.telemetry.ctx.hcaptcha_token = radar
+        return form
+
+    def _confirmation_token(self) -> str:
+        if self.ctoken:
+            return self.ctoken
+        form = self._confirmation_token_form()
+        self.stage = "setup"
+        if not self._begin_write("token_started"):
+            raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "原支付方式准备结果待核实，请查询原订单")
         response = self._stripe_session().post(f"{STRIPE_BASE}/v1/confirmation_tokens",
                                                content=urlencode(form), timeout=self.timeout)
         payload: Dict[str, Any] = {}
@@ -733,6 +804,7 @@ class PlusHarProtocol:
             raise DomainError(ErrorCode.PAYMENT_DECLINED if declined else ErrorCode.CHECKOUT_UPSTREAM_ERROR,
                               message)
         self.ctoken = token
+        self._checkpoint()
         logger.info("plus_har_ctoken %s…", token[:14])
         preview = payload.get("payment_method_preview")
         if isinstance(preview, dict) and str(preview.get("id") or "").startswith("pm_"):
@@ -740,13 +812,24 @@ class PlusHarProtocol:
         return token
 
     # ── 5. confirm ─────────────────────────────────────────────────
+    def _confirm_body(self) -> Dict[str, Any]:
+        """checkout/confirm 请求体。
+
+        2026-11-14 HAR：应付为 0 时上游只发 3 个字段（没有 save 标志），
+        返回 setup_intent；非零结账才带 save_payment_method_for_reuse。
+        """
+        body: Dict[str, Any] = {"checkout_session_id": self.checkout_id}
+        if self.amount_minor and self.amount_minor > 0:
+            body["save_payment_method_for_reuse"] = True
+        body["confirm_token"] = self.ctoken
+        body["selected_payment_method_type"] = "card"
+        return body
+
     def _app_confirm(self) -> Dict[str, Any]:
-        body = {
-            "checkout_session_id": self.checkout_id,
-            "save_payment_method_for_reuse": True,
-            "confirm_token": self.ctoken,
-            "selected_payment_method_type": "card",
-        }
+        body = self._confirm_body()
+        self.stage = "payment"
+        if not self._begin_write("app_confirmation_started"):
+            raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "原商户确认已发出，请查询原付款结果")
         response = self._app("POST", "/backend-api/payments/checkout/confirm", json_body=body,
                              telemetry=oai_telemetry_header((time.time() - self.t0) * 1000))
         payload = _json(response)
@@ -762,7 +845,9 @@ class PlusHarProtocol:
             self.confirm_return_url = return_url
         self.intent_id = intent_id
         self.intent_secret = secret
-        logger.info("plus_har_confirm status=%s intent=%s", payload.get("status"), intent_id[:12])
+        self._checkpoint()
+        logger.info("plus_har_confirm status=%s intent=%s keys=%s", payload.get("status"),
+                    intent_id[:12], sorted(payload.keys())[:8])
         return payload
 
     def _return_url(self) -> str:
@@ -788,6 +873,9 @@ class PlusHarProtocol:
             "client_attribution_metadata[merchant_integration_source]": "l1",
             "client_secret": self.intent_secret,
         }
+        self.stage = "payment"
+        if not self._begin_write("stripe_confirmation_started"):
+            raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "原 Intent 确认已发出，请查询原付款结果")
         response = self._stripe_session().post(
             f"{STRIPE_BASE}/v1/{kind}/{self.intent_id}/confirm",
             content=urlencode(form), timeout=self.timeout,
@@ -852,7 +940,7 @@ class PlusHarProtocol:
                 out.payment_method_id = pm_id
             amount = pi_obj.get("amount")
             if (isinstance(amount, int) and not isinstance(amount, bool)
-                    and self.amount_minor and amount != self.amount_minor):
+                    and self.amount_minor is not None and amount != self.amount_minor):
                 out.state = "unknown"
                 out.message = f"Intent 金额 {amount} 与结账应付额 {self.amount_minor} 不一致；{out.message}"
                 return out
@@ -874,7 +962,8 @@ class PlusHarProtocol:
         self.stage = "payment"
         status = str(page.get("status") or "")
         payment_status = str(page.get("payment_status") or "")
-        if status == "complete" and payment_status in {"paid", "no_payment_required"}:
+        if (status == "complete" and payment_status in {"paid", "no_payment_required"}
+                and (payment_status != "no_payment_required" or self.amount_minor == 0)):
             if not self.read_only:
                 self._ack_checkout()
             if self._subscription_active():
@@ -886,10 +975,10 @@ class PlusHarProtocol:
                 out.intent_status = intent_status or "succeeded"
                 out.message = "付款已确认，等待 Plus 订阅生效"
             return out
-        if intent_status == "succeeded":
+        if intent_status in {"succeeded", "processing", "requires_capture"}:
             out.state = "pending"
             out.intent_status = intent_status
-            out.message = "付款已确认，等待结账状态更新"
+            out.message = "付款已确认，等待结账状态更新" if intent_status == "succeeded" else "原付款正在处理中"
             return out
         if intent_status in {"requires_payment_method", "canceled", "cancelled"}:
             out.state = "card_declined"
@@ -908,6 +997,32 @@ class PlusHarProtocol:
 
     # ── main ───────────────────────────────────────────────────────
     def pay(self) -> PaymentOutcome:
+        self.stage = har_recovery_stage(self._operations)
+        if not self.read_only and not self.runtime.attempt_id and self.mode != "off":
+            self.runtime.begin_attempt()
+        try:
+            result = self._pay()
+        except Exception as exc:
+            declined = isinstance(exc, DomainError) and str(exc.code) == str(ErrorCode.PAYMENT_DECLINED)
+            failure = PaymentOutcome(state="card_declined" if declined else "unknown",
+                code=str(exc.code) if isinstance(exc, DomainError) else None,
+                message=redact_sensitive(str(exc))[:240],
+                intent_status=self._operations.get("har_intent_status"))
+            self._remember_result(failure)
+            if self.mode != "off":
+                self.runtime.result(failure.state, self.stage)
+            raise
+        self._remember_result(result)
+        if self.mode != "off":
+            self.runtime.result(result.state, self.stage)
+        return result
+
+    def _pay(self) -> PaymentOutcome:
+        terminal = self._operations.get("har_terminal_result")
+        if isinstance(terminal, dict):
+            self.stage = terminal.get("stage") or self.stage
+            fields = ("state", "code", "decline_code", "message", "intent_status", "charge_id", "payment_method_id")
+            return PaymentOutcome(**{key: terminal[key] for key in fields if key in terminal})
         if not self.checkout_url and not self.checkout_id:
             raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "缺少结账会话")
         self._prepare()
@@ -921,18 +1036,37 @@ class PlusHarProtocol:
         # sentinel right after reading the session, before Elements boots.
         self._sentinel("chatgpt_checkout")
         if str(payload.get("status") or "") == "complete":
+            if not self.amount_verified:
+                self.amount_minor = self._total_minor(payload)
+                self.amount_verified = True
             out = self._settle()
             if out.state == "unknown":
                 out.state = "pending"
                 out.message = "原结账已完成，正在核对订阅"
             return out
-        self.amount_minor = self._total_minor(payload)
+        recovering_payment = har_recovery_stage(self._operations) == "payment" or bool(self.intent_id)
+        if not (recovering_payment and self.amount_verified):
+            self.amount_minor = self._total_minor(payload)
+            self.amount_verified = True
+        if self.expected_amount_minor is None:
+            self.expected_amount_minor = self.amount_minor
         logger.info("plus_har_checkout id=%s status=%s total=%s %s",
                     self.checkout_id, payload.get("status"), self.amount_minor, self.currency)
         if self.telemetry is not None:
             self.telemetry.ctx.amount = self.amount_minor
         if self.read_only:
             return self._read_only_settle()
+        if recovering_payment:
+            recovered = self._read_only_settle()
+            if recovered.resume_allowed:
+                self._sentinel("checkout_session_approval")
+                self._intent_confirm()
+                self._flush(PHASE_CONFIRM)
+                return self._settle()
+            return recovered
+        if self._operations.get("token_started") and not self.ctoken:
+            self.stage = "setup"
+            return PaymentOutcome(state="unknown", message="原支付方式准备结果待核实，请继续查询原订单")
 
         self._elements_session()
         if self.mode != "off":
@@ -969,7 +1103,21 @@ class PlusHarProtocol:
 
         self._sentinel("checkout_session_approval")
         self._sentinel("chatgpt_checkout")
-        self._app_confirm()
+        if self.mode != "off":
+            self.runtime.confirm_started()
+        confirmed = self._app_confirm()
+        if not self.intent_id:
+            # 200 + status=blocked/failed 时上游不返回 Intent：这是明确拒绝，不是未知状态。
+            reason = str((confirmed or {}).get("message")
+                         or (confirmed or {}).get("error")
+                         or (confirmed or {}).get("status") or "结账确认被上游拒绝")
+            self.stage = "payment"
+            out = PaymentOutcome()
+            out.state = "request_rejected"
+            out.message = redact_sensitive(reason)[:240]
+            out.raw = self.raw
+            logger.info("plus_har_confirm_rejected reason=%s", out.message[:120])
+            return out
         self._sentinel("checkout_session_approval")
         self._intent_confirm()
         self._flush(PHASE_CONFIRM)
@@ -988,7 +1136,7 @@ class PlusHarProtocol:
         主动返回 pending/checkout，前端已经有 `quoteChanged` 分支接这个状态。
         税后更低（优惠/免税）直接放行，按实际应付额收款。
         """
-        if not self.expected_amount_minor or self.amount_minor <= self.expected_amount_minor:
+        if self.expected_amount_minor is None or self.amount_minor <= self.expected_amount_minor:
             return None
         self.stage = "checkout"
         out = PaymentOutcome()
@@ -1000,46 +1148,99 @@ class PlusHarProtocol:
         return out
 
     def _read_only_settle(self) -> PaymentOutcome:
-        """Status query: read the checkout (and the intent when known), never pay."""
-        out = PaymentOutcome()
-        out.raw = self.raw
+        """Read existing state; a separate explicit POST may resume an unsent step."""
+        out = PaymentOutcome(raw=self.raw)
+        self.stage = har_recovery_stage(self._operations)
+        if self.intent_id:
+            self.stage = "payment"
         page = self.raw.get("checkout") if isinstance(self.raw.get("checkout"), dict) else {}
         status = str(page.get("status") or "")
         payment_status = str(page.get("payment_status") or "")
-        if status == "complete" and payment_status in {"paid", "no_payment_required"}:
+        if (status == "complete" and payment_status in {"paid", "no_payment_required"}
+                and (payment_status != "no_payment_required" or self.amount_minor == 0)):
+            self.stage = "payment"
             out.state = "paid" if self._subscription_active() else "pending"
             out.intent_status = "succeeded"
             out.message = "原结账已完成" if out.state == "paid" else "付款已确认，等待订阅生效"
             return out
+        if self.stage == "payment" and not self.intent_id and page.get("checkout_session_id") == self.checkout_id:
+            intent_id, secret, return_url = payment_intent_from_confirm(page)
+            if intent_id.startswith(("pi_", "seti_")) and secret.startswith(intent_id + "_secret_"):
+                self.intent_id, self.intent_secret = intent_id, secret
+                if return_url:
+                    self.confirm_return_url = return_url
+                self._checkpoint()
         if self.intent_id and self.intent_secret:
+            self.stage = "payment"
             try:
                 intent = self.client.retrieve_stripe_intent(
                     intent_id=self.intent_id, client_secret=self.intent_secret,
                     publishable_key=self.publishable_key)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 intent = {}
+            if not isinstance(intent, dict) or intent.get("id") != self.intent_id:
+                out.intent_status = self._operations.get("har_intent_status")
+                out.message = "原 Intent 状态暂未核实，请继续查询原订单"
+                return out
+            self.raw["intent"] = intent
             state = str(intent.get("status") or "")
-            if state == "succeeded":
+            out.intent_status = state or self._operations.get("har_intent_status")
+            if state:
+                self._operations["har_intent_status"] = state
+            if state in {"succeeded", "processing", "requires_capture"}:
                 out.state = "pending"
-                out.intent_status = state
-                out.message = "付款已确认，等待结账状态更新"
-                return out
-            if state in {"requires_payment_method", "canceled", "cancelled"}:
+                out.message = "付款已确认，等待结账状态更新" if state == "succeeded" else "原付款正在处理中"
+            elif state == "requires_action":
+                out.state = "challenge_required"
+                out.message = "原付款仍需继续验证，请查询原订单状态"
+            elif state in {"requires_payment_method", "canceled", "cancelled"}:
                 out.state = "card_declined"
-                out.intent_status = state
-                out.message = "Stripe 未完成本次付款"
-                return out
-        out.state = "pending"
-        out.message = "原结账尚未提交付款"
+                error = _stripe_error(intent)
+                out.code, out.decline_code = error.get("code"), error.get("decline_code")
+                out.message = error.get("message") or "Stripe 未完成本次付款"
+            elif state == "requires_confirmation":
+                out.state = "pending"
+                out.resume_allowed = self._intent_resume_allowed(intent)
+                out.message = "原 Intent 等待确认，可继续原支付" if out.resume_allowed else "原 Intent 确认结果待核实，请继续查询"
+            else:
+                out.message = "原 Intent 返回未核实状态，请继续查询原订单"
+            return out
+        if self.stage == "payment":
+            out.intent_status = self._operations.get("har_intent_status")
+            out.message = "原商户确认结果待核实，请继续查询原订单"
+        elif self._operations.get("token_started"):
+            self.stage = "setup"
+            out.state = "pending" if self.ctoken else "unknown"
+            out.resume_allowed = bool(self.ctoken and self.amount_verified)
+            out.message = "原确认令牌已准备，可继续原支付" if out.resume_allowed else "原支付方式准备结果待核实，请继续查询"
+        else:
+            out.state = "pending"
+            out.message = "原结账尚未提交付款"
         return out
 
+    def _intent_resume_allowed(self, intent: Dict[str, Any]) -> bool:
+        if (self._operations.get("stripe_confirmation_started") or not self.ctoken
+                or not self.amount_verified or intent.get("id") != self.intent_id
+                or (self.expected_amount_minor is not None and self.amount_minor > self.expected_amount_minor)
+                or intent.get("status") != "requires_confirmation"):
+            return False
+        if self.intent_id.startswith("pi_"):
+            amount = intent.get("amount")
+            return (isinstance(amount, int) and not isinstance(amount, bool) and amount == self.amount_minor
+                    and str(intent.get("currency") or "").upper() == self.currency)
+        return self.intent_id.startswith("seti_") and self.amount_minor == 0
+
     def _flush(self, phase: int) -> None:
-        if self.mode == "off" or self.telemetry is None:
+        if self.mode == "off":
             return
-        try:
-            self.telemetry.emit_through(phase)
-        except Exception:  # noqa: BLE001
-            pass
+        phases = {PHASE_ELEMENTS: "elements_loaded", PHASE_CAPTCHA: "consumer_lookups",
+                  PHASE_CARD_ENTRY: "card_metadata", PHASE_TAXES: "taxes",
+                  PHASE_TAX_ID: "tax_id", PHASE_TOKEN: "confirmation_token", PHASE_CONFIRM: "intent_confirm"}
+        now = time.perf_counter_ns()
+        self.runtime.phase_completed(phases[phase], (now - self._phase_start_ns) / 1000000)
+        self._phase_start_ns = now
+        # Historical SDK/RUM records are reference schemas, not live observations.
+        # The API flushes the measured outbox after the payment response.
 
     def pay_from_url(self, retries: int = 3) -> PaymentOutcome:
         last: Optional[Exception] = None
@@ -1071,10 +1272,12 @@ def outcome_from_payment(result: PaymentOutcome, *, stage: str = "payment") -> D
         payload["charge_id"] = result.charge_id
     if result.payment_method_id:
         payload["payment_method_id"] = result.payment_method_id
+    if result.resume_allowed:
+        payload["resume_allowed"] = True
     return payload
 
 
-__all__ = ["PlusHarProtocol", "outcome_from_payment", "run_har_context", "har_engine_enabled"]
+__all__ = ["PlusHarProtocol", "outcome_from_payment", "run_har_context", "har_engine_enabled", "har_recovery_stage"]
 
 
 def run_har_context(
@@ -1092,23 +1295,44 @@ def run_har_context(
     `bind-and-pay-protocol` router already speaks, and keeps the device plus the
     Stripe ids in `context` so a follow-up status query uses the same device.
     """
-    try:
-        restore_account(client, str(spec.get("account_id") or ""))
-    except DomainError as exc:
-        payload = outcome("unknown", "checkout", redact_sensitive(exc.message)[:240],
-                          code=str(exc.code))
-        payload["stage"] = "checkout"
-        return payload
-    except Exception as exc:  # noqa: BLE001
-        payload = outcome("unknown", "checkout", redact_sensitive(str(exc))[:240])
-        payload["stage"] = "checkout"
-        return payload
-    if client.account_id:
-        context["account_id"] = client.account_id
+    terminal = context.get("har_terminal_result")
+    if isinstance(terminal, dict):
+        return dict(terminal)
+    if (context.get("confirmation_token") or context.get("intent_id")) and context.get("har_write_tracking") != 1:
+        # Earlier revisions did not persist dispatch boundaries. Missing proof
+        # of an unsent operation is not permission to send the operation again.
+        context["app_confirmation_started"] = True
+        if context.get("intent_id"):
+            context["stripe_confirmation_started"] = True
+    if context.get("confirmation_token"):
+        context["token_started"] = True
+    if context.get("intent_id"):
+        context["app_confirmation_started"] = True
+    recovery_stage = har_recovery_stage(context)
+    runtime = context.get("runtime_telemetry") or spec.get("runtime_telemetry")
+    if not isinstance(runtime, CheckoutTelemetry):
+        runtime = CheckoutTelemetry(str(spec.get("checkout_id") or ""))
+    context["runtime_telemetry"] = runtime
     device = None
     stored = context.get("har_device")
     if isinstance(stored, dict) and stored:
         device = DeviceProfile.from_dict(stored)
+        if isinstance(client, ChatGPTClient):
+            client.use_browser_defaults(device.browser_identity())
+    try:
+        restore_account(client, str(spec.get("account_id") or ""))
+    except DomainError as exc:
+        payload = outcome("unknown", recovery_stage, redact_sensitive(exc.message)[:240],
+                          code=str(exc.code), intent_status=context.get("har_intent_status"))
+        payload["stage"] = recovery_stage
+        return payload
+    except Exception as exc:  # noqa: BLE001
+        payload = outcome("unknown", recovery_stage, redact_sensitive(str(exc))[:240],
+                          intent_status=context.get("har_intent_status"))
+        payload["stage"] = recovery_stage
+        return payload
+    if client.account_id:
+        context["account_id"] = client.account_id
     currency = str(spec.get("currency") or "USD").upper()
     country = str(spec.get("country") or (billing or {}).get("country") or "US").upper()
     engine = PlusHarProtocol(
@@ -1125,27 +1349,48 @@ def run_har_context(
         email=str((billing or {}).get("email") or ""),
         country=country,
         account_id=str(client.account_id or spec.get("account_id") or ""),
+        device_key=str(getattr(client, "device_id", "") or ""),
         processor=str(spec.get("processor") or ""),
         confirm_return_url=str(spec.get("confirm_return_url") or ""),
         device=device,
         read_only=read_only,
         hcaptcha_token=str(context.get("hcaptcha_token") or ""),
+        operation_context=context,
     )
+    engine.runtime = runtime
     if context.get("intent_id"):
         engine.intent_id = str(context["intent_id"])
         engine.intent_secret = str(context.get("intent_secret") or "")
     if context.get("confirmation_token"):
         engine.ctoken = str(context["confirmation_token"])
-    if context.get("amount_minor"):
+    if context.get("amount_minor") is not None:
         engine.amount_minor = int(context["amount_minor"])
+        engine.amount_verified = True
         engine.expected_amount_minor = engine.amount_minor
+    if context.get("intent_return_url"):
+        engine.confirm_return_url = str(context["intent_return_url"])
+    confirmed_amount = spec.get("expected_amount")
+    if confirmed_amount is None:
+        confirmed_amount = spec.get("amount")
     try:
+        if confirmed_amount is not None:
+            engine.expected_amount_minor = _minor(confirmed_amount, currency)
         result = engine.pay()
     except DomainError as exc:
         declined = str(exc.code) == str(ErrorCode.PAYMENT_DECLINED)
-        payload = outcome("card_declined" if declined else "unknown", engine.stage,
-                          redact_sensitive(exc.message)[:240], code=str(exc.code))
+        payload = dict(context["har_terminal_result"]) if isinstance(context.get("har_terminal_result"), dict) else outcome(
+            "card_declined" if declined else "unknown", engine.stage,
+            redact_sensitive(exc.message)[:240], code=str(exc.code), intent_status=context.get("har_intent_status"))
         payload["stage"] = engine.stage
+        if engine.mode != "off":
+            runtime.result(payload["state"], engine.stage)
+        return payload
+    except Exception as exc:
+        payload = outcome("unknown", engine.stage, redact_sensitive(str(exc))[:240],
+                          intent_status=context.get("har_intent_status"))
+        payload["stage"] = engine.stage
+        if engine.mode != "off":
+            runtime.result("unknown", engine.stage)
         return payload
     finally:
         context["har_device"] = engine.device.to_dict()
@@ -1154,7 +1399,7 @@ def run_har_context(
         if engine.intent_id:
             context["intent_id"] = engine.intent_id
             context["intent_secret"] = engine.intent_secret
-        if engine.amount_minor:
+        if engine.amount_verified:
             context["amount_minor"] = engine.amount_minor
             # 税费后的应付额回写给订单视图（HAR 里 UI 也是按税后金额收款）
             context["quoted"] = True

@@ -1,4 +1,4 @@
-import type { BindAndPayProtocolResult, BillingInput, ProtocolPayResult, TeamCardPayload } from "../api/client";
+import type { BindAndPayProtocolResult, BillingInput, ProtocolPayResult, CardPayload } from "../api/client";
 
 export const PROTOCOL_STAGE_LABELS = {
   setup: "支付方式准备",
@@ -18,9 +18,11 @@ export function protocolStateLabel(state: string): string {
   return state;
 }
 
-/** A further POST is explicit and is only offered before starting or after an updated quote. */
+/** A POST starts an untouched order, accepts a quote, or resumes a server-verified unsent step. */
 export function protocolPostReady(result: BindAndPayProtocolResult | null): boolean {
-  return result === null || result.state === "not_started" || (result.state === "pending" && result.stage === "checkout");
+  return result === null || result.state === "not_started"
+    || (result.state === "pending" && (result.stage === "checkout"
+      || (result.resume_allowed === true && (result.stage === "payment" || result.stage === "setup"))));
 }
 
 export function protocolBillingError(billing: BillingInput): string | null {
@@ -34,7 +36,7 @@ export function protocolBillingError(billing: BillingInput): string | null {
   return null;
 }
 
-export function protocolCardError(card: TeamCardPayload): string | null {
+export function protocolCardError(card: CardPayload): string | null {
   if (!/^\d{12,19}$/.test(card.number.replace(/[\s-]/g, ""))) return "请填写有效卡号。";
   if (!/^\d{3,4}$/.test(card.cvc)) return "请填写 3 至 4 位 CVC。";
   if (!/^\d{1,2}$/.test(card.exp_month) || Number(card.exp_month) < 1 || Number(card.exp_month) > 12) return "请填写 01 至 12 的到期月份。";

@@ -1,25 +1,18 @@
-"""Per-attempt randomised browser/device profile for the HAR-faithful Plus flow.
+"""Browser metadata and checkout IDs for the Plus flow.
 
-The 2026-10-29 capture was made on one fixed machine
-(macOS / Chrome 156.0.8078.48 / 2560x1326@2x / Asia/Tokyo / en-US).  Replaying
-those exact values would make every order share one device, so this module
-builds a *fresh but internally consistent* device for each payment attempt:
-
-    - OS + Chrome build + UA + User-Agent Client Hints all agree
-    - screen / availHeight / devicePixelRatio / cores / memory agree
-    - timezone + locale agree with the billing country (or an explicit override)
-    - canvas / audio / plugin / connection signals look like a real browser
-    - Stripe ids (guid / muid / sid / fingerprint id / stripe_js_id) are new
-
-Everything that the HAR shows as a per-device value is generated here; every
-value that the HAR shows as protocol structure is left to the flow module.
+Recorded session fields override cached or generated fallback values. Browser
+metadata and per-checkout IDs are separate: importing a recorded browser keeps
+an existing checkout's Stripe IDs intact. An identifier/seed alone does not
+reconstruct the browser or its hardware.
 """
 from __future__ import annotations
 
 import hashlib
+from functools import lru_cache
 import json
 import os
 import random
+import re
 import secrets
 import string
 import time
@@ -28,12 +21,13 @@ import base64
 
 import pathlib
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Dict, Optional
 
 import sys
 
 from .countries import timezone_for
+from .session_fingerprint import chromium_ua, fingerprint_os
 
 # Chrome releases around the capture (Oct 2026).  Each entry is a real
 # versionhistory.googleapis.com build string; the flow only needs a coherent
@@ -193,6 +187,63 @@ class DeviceProfile:
     frame_path: str = ""
     frame_token: str = ""
     created_at: float = field(default_factory=time.time)
+    recorded_client_hints: Optional[Dict[str, str]] = None
+    recorded_accept_language: str = ""
+
+    def with_session_fingerprint(self, fingerprint: Dict[str, Any]) -> "DeviceProfile":
+        """Overlay recorded browser values while preserving this checkout's IDs."""
+        if not fingerprint:
+            return self
+        changes: Dict[str, Any] = {}
+        ua = str(fingerprint.get("ua") or "")
+        platform = str(fingerprint.get("platform") or "")
+        if ua or platform:
+            os_key = fingerprint_os(ua or self.ua, platform)
+            defaults = _OS_PROFILES[os_key]
+            changes.update(os_key=os_key, platform=defaults["platform"],
+                           os_label=defaults["os_label"], ch_platform=defaults["ch_platform"],
+                           ch_arch=defaults["arch"], ch_bitness=defaults["bitness"],
+                           ch_platform_version="")
+        if ua:
+            changes["ua"] = ua
+            version = re.search(r"(?:Chrome|Chromium)/([\d.]+)", ua)
+            if version:
+                build = version.group(1)
+                changes.update(chrome_build=build, chrome_major=build.split(".", 1)[0])
+            elif not chromium_ua(ua):
+                changes["recorded_client_hints"] = {}
+        for key in ("platform", "locale", "timezone", "screen_w", "screen_h", "avail_h",
+                    "dpr", "cores", "memory", "canvas", "audio"):
+            if key in fingerprint:
+                changes[key] = fingerprint[key]
+        if "screen_h" in changes and "avail_h" not in changes:
+            changes["avail_h"] = min(self.avail_h, changes["screen_h"])
+        if "timezone" in changes:
+            changes["timezone_offset_min"] = _offset_minutes(changes["timezone"])
+        if "languages" in fingerprint:
+            languages = fingerprint["languages"]
+            changes["languages"] = ",".join(languages) if isinstance(languages, list) else str(languages)
+        if "accept_language" in fingerprint:
+            changes["recorded_accept_language"] = str(fingerprint["accept_language"])
+        if "client_hints" in fingerprint:
+            hints = dict(fingerprint["client_hints"])
+            changes["recorded_client_hints"] = hints
+            for header, key in (("sec-ch-ua-platform", "ch_platform"),
+                                ("sec-ch-ua-platform-version", "ch_platform_version"),
+                                ("sec-ch-ua-arch", "ch_arch"), ("sec-ch-ua-bitness", "ch_bitness")):
+                if header in hints:
+                    changes[key] = hints[header] if key == "ch_platform" else hints[header].strip('"')
+        return replace(self, **changes)
+
+    def browser_identity(self) -> Dict[str, Any]:
+        """Browser values only; checkout IDs never become session metadata."""
+        return {
+            "ua": self.ua, "platform": self.platform, "locale": self.locale,
+            "languages": [value for value in self.languages.split(",") if value],
+            "timezone": self.timezone, "screen_w": self.screen_w, "screen_h": self.screen_h,
+            "avail_h": self.avail_h, "dpr": self.dpr, "cores": self.cores, "memory": self.memory,
+            "accept_language": self.accept_language(), "client_hints": self.client_hint_headers(),
+        }
 
     # ── construction ────────────────────────────────────────────────
     @classmethod
@@ -327,7 +378,7 @@ class DeviceProfile:
     def frame_size(self) -> str:
         # Capture shape: 2560w_1326h_30d_2r -> screen.width, screen.height,
         # (screen.height - availHeight), devicePixelRatio.
-        return f"{self.screen_w}w_{self.screen_h}h_{self.chrome_px}d_{int(self.dpr)}r"
+        return f"{self.screen_w}w_{self.screen_h}h_{self.chrome_px}d_{self.dpr:g}r"
 
     @property
     def chrome_px(self) -> int:
@@ -336,6 +387,8 @@ class DeviceProfile:
     def client_hint_headers(self) -> Dict[str, str]:
         """`sec-ch-ua*` exactly as the capture sends them (no mobile hints on
         desktop, empty model string included)."""
+        if self.recorded_client_hints is not None:
+            return dict(self.recorded_client_hints)
         headers = {
             "sec-ch-ua": self.sec_ch_ua,
             "sec-ch-ua-mobile": "?0",
@@ -352,6 +405,8 @@ class DeviceProfile:
 
     def accept_language(self) -> str:
         """`en-US,en;q=0.9` exactly as the capture sends it."""
+        if self.recorded_accept_language:
+            return self.recorded_accept_language
         primary = self.locale.split("-")[0]
         value = f"{self.locale},{primary};q=0.9"
         if primary != "en":
@@ -387,9 +442,9 @@ class DeviceProfile:
             "origin": "https://js.stripe.com",
             "priority": "u=1, i",
             "referer": "https://js.stripe.com/",
-            "sec-ch-ua": self.sec_ch_ua,
-            "sec-ch-ua-mobile": "?0",
-            "sec-ch-ua-platform": self.ch_platform,
+            **{key: value for key, value in self.client_hint_headers().items()
+               if self.recorded_client_hints is not None
+               or key in {"sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform"}},
             "sec-fetch-dest": "empty",
             "sec-fetch-mode": "cors",
             "sec-fetch-site": "same-site",
@@ -406,9 +461,9 @@ class DeviceProfile:
             "origin": "https://m.stripe.network",
             "priority": "u=1, i",
             "referer": "https://m.stripe.network/",
-            "sec-ch-ua": self.sec_ch_ua,
-            "sec-ch-ua-mobile": "?0",
-            "sec-ch-ua-platform": self.ch_platform,
+            **{key: value for key, value in self.client_hint_headers().items()
+               if self.recorded_client_hints is not None
+               or key in {"sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform"}},
             "sec-fetch-dest": "empty",
             "sec-fetch-mode": "cors",
             "sec-fetch-site": "same-site",
@@ -421,10 +476,27 @@ class DeviceProfile:
         return (f"stripe.js/{self._js_hash()}; stripe-js-v3/{self._js_hash()}; "
                 "payment-element; deferred-intent")
 
-    def _js_hash(self) -> str:
-        # The capture pins the deployed stripe.js build hash.  Derive a stable
-        # 10-hex value per device so two orders never share one build hash.
-        return hashlib.sha256(f"stripe-js:{self.fingerprint_id}".encode()).hexdigest()[:10]
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def _js_hash() -> str:
+        # Compatibility method name: this identifies the SDK build, not hardware.
+        catalog = json.loads(pathlib.Path(__file__).with_name("stripe_events.json").read_text())
+        build = str(catalog.get("source", {}).get("stripe_js_build") or "")
+        if not re.fullmatch(r"[0-9a-f]{10}", build):
+            raise ValueError("Stripe event catalog is missing its SDK build identifier")
+        return build
+
+    @property
+    def browser_family(self) -> str:
+        if "Firefox/" in self.ua:
+            return "Firefox"
+        if "Edg/" in self.ua:
+            return "Edge"
+        if "Chrome/" in self.ua or "Chromium/" in self.ua:
+            return "Chrome"
+        if "Safari/" in self.ua:
+            return "Safari"
+        return "Other"
 
 
 def _detect_os() -> str:
@@ -495,7 +567,9 @@ def device_for_account(account_id: str, country: str = "US") -> "DeviceProfile":
                 return profile
             except Exception:  # noqa: BLE001
                 pass
-    profile = DeviceProfile.random(country=country)
+    # Seed the fallback choices; persisted profiles retain the generated IDs.
+    # Recorded session fields override these host-dependent defaults later.
+    profile = DeviceProfile.random(country=country, seed=key)
     payload = profile.to_dict()
     payload["owner"] = key
     payload["saved_at"] = int(time.time())

@@ -29,6 +29,14 @@ class PromoCampaignOut(BaseModel):
     promotion_type: str | None = None
 
 
+class AppliedPromoOut(BaseModel):
+    promo_campaign_id: str
+    discount_type: str | None = None
+    discount_percentage: float | None = None
+    duration_num_periods: int | None = None
+    discount_expires_at: str | None = None
+
+
 class PromoEligibilityOut(BaseModel):
     account_id: str | None = None
     current_plan_type: str | None = None
@@ -36,6 +44,9 @@ class PromoEligibilityOut(BaseModel):
     is_free: bool
     plus_eligible: bool
     campaigns: list[PromoCampaignOut]
+    default_offer_id: str | None = None
+    offer_ids: list[str] = []
+    applied_promo: AppliedPromoOut | None = None
 
 
 def _error(exc: DomainError) -> HTTPException:
@@ -93,6 +104,13 @@ async def promo_eligibility(payload: PromoEligibilityRequest) -> PromoEligibilit
             )
             for item in result.campaigns
         ],
+        default_offer_id=result.default_offer_id,
+        offer_ids=list(result.offer_ids),
+        applied_promo=(
+            AppliedPromoOut(**{k: v for k, v in result.applied_promo.items()
+                               if k in AppliedPromoOut.model_fields})
+            if result.applied_promo else None
+        ),
     )
 
 

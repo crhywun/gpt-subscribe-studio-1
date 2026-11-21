@@ -1,12 +1,10 @@
-import type { Plan } from "./api/client";
+import type { Plan, TeamOrderInput } from "./api/client";
 
-export type Family = "plus" | "go" | "pro" | "team";
+export type Family = "plus" | "team";
 
 export const FAMILIES: { id: Family; label: string; hint: string }[] = [
   { id: "plus", label: "Plus", hint: "官方 Plus" },
-  { id: "go", label: "Go", hint: "官方 Go" },
-  { id: "pro", label: "Pro", hint: "三档用量" },
-  { id: "team", label: "Team", hint: "托管长链" },
+  { id: "team", label: "Team", hint: "团队工作区" },
 ];
 
 export const PRO_TIERS: { id: Plan; label: string; hint: string }[] = [
@@ -14,8 +12,6 @@ export const PRO_TIERS: { id: Plan; label: string; hint: string }[] = [
   { id: "pro", label: "More", hint: "$200" },
   { id: "pro_max", label: "Max", hint: "$500" },
 ];
-
-export const SEAT_PRESETS = [2, 3, 5, 8, 10];
 
 export const REGIONS: { code: string; label: string }[] = [
   { code: "US", label: "美国" },
@@ -45,15 +41,42 @@ export const REGIONS: { code: string; label: string }[] = [
   { code: "ZA", label: "南非" },
 ];
 
+export type TeamDraft = Omit<TeamOrderInput, "plan" | "seat_quantity"> & { seat_quantity: string };
+
+export const EMPTY_TEAM_DRAFT: TeamDraft = {
+  workspace_name: "", seat_quantity: "5", price_interval: "month", billing_country: "",
+};
+
+export function teamDraftFromInput(input: TeamOrderInput): TeamDraft {
+  return {
+    workspace_name: input.workspace_name,
+    seat_quantity: String(input.seat_quantity),
+    price_interval: input.price_interval,
+    billing_country: input.billing_country,
+  };
+}
+
+export function teamOrderInput(draft: TeamDraft): TeamOrderInput {
+  const name = draft.workspace_name.trim();
+  if (!name || Array.from(name).length > 100) throw new Error("请输入 1 至 100 个字符的工作区名称。");
+  const seats = Number(draft.seat_quantity);
+  if (!Number.isInteger(seats) || String(seats) !== draft.seat_quantity || seats < 1 || seats > 999) {
+    throw new Error("席位数须为 1 至 999 的整数。");
+  }
+  if (draft.price_interval !== "month" && draft.price_interval !== "year") throw new Error("请选择月付或年付。");
+  if (!REGIONS.some(({ code }) => code === draft.billing_country)) throw new Error("请选择账单国家/地区。");
+  return {
+    plan: "team", workspace_name: name, seat_quantity: seats,
+    price_interval: draft.price_interval, billing_country: draft.billing_country,
+  };
+}
+
 export function isProFamily(value: Plan): boolean {
   return value === "pro_lite" || value === "pro" || value === "pro_max";
 }
 
 export function familyOf(value: Plan): Family {
-  if (value === "go") return "go";
-  if (value === "team") return "team";
-  if (isProFamily(value)) return "pro";
-  return "plus";
+  return value === "team" ? "team" : "plus";
 }
 
 export function planLabel(value: string): string {

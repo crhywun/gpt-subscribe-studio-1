@@ -1,3 +1,4 @@
+import "./checkout-telemetry.test";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { MantineProvider } from "@mantine/core";
@@ -28,7 +29,7 @@ const input: BindAndPayProtocolInput = {
 function renderPanel() {
   return renderToStaticMarkup(<MantineProvider><form><ProtocolPayPanel orderId={order.id}
     bindBeforePay country="DE" sessionEmail="fixture@example.invalid" amount="20" currency="usd"
-    publishableKey="pk_test_fixture" checkoutUrl={order.checkout_url} pmMode="stripe" /></form></MantineProvider>);
+    checkoutUrl={order.checkout_url} /></form></MantineProvider>);
 }
 
 test("Plus bindBeforePay renders server card inputs and never renders Stripe or saved-card components", () => {
@@ -68,11 +69,11 @@ test("Plus starts with empty card and real-address fields while prefiling only a
   assert.ok(!html.includes("4242424242424242")); // release-check: ignore
 });
 
-test("new Plus order configuration retains both protocol and Stripe input modes", () => {
+test("order configuration exposes protocol payment only", () => {
   const html = renderToStaticMarkup(<MantineProvider><OrderNew onRecord={() => {}} /></MantineProvider>);
-  assert.ok(html.includes("协议提交（服务端提交卡号）"));
-  assert.ok(html.includes("Stripe 输入框（浏览器换 pm_）"));
-  assert.ok(html.includes("Plus 协议模式沿用当前订单结账，按账单地址核算税费后确认付款"));
+  assert.ok(!html.includes("支付方式"));
+  assert.ok(!html.includes("Stripe 输入框"));
+  assert.ok(html.includes("协议模式：沿用当前订单 checkout"));
   assert.ok(html.includes("confirmation_tokens"));
   assert.ok(html.includes("ChatGPT confirm"));
   assert.ok(html.includes("PaymentIntent confirm"));
@@ -165,6 +166,17 @@ test("only an untouched order or an explicit checkout continuation is ready for 
   assert.equal(protocolPostReady({ state: "pending", stage: "payment" }), false);
 });
 
+test("only a server-verified unsent recovery step enables another payment POST", () => {
+  for (const stage of ["setup", "payment"] as const) {
+    const pending: BindAndPayProtocolResult = { state: "pending", stage };
+    assert.equal(protocolPostReady(pending), false);
+    assert.equal(protocolPostReady({ ...pending, resume_allowed: true }), true);
+    for (const state of ["unknown", "challenge_required", "processing", "paid", "card_declined"]) {
+      assert.equal(protocolPostReady({ ...pending, state, resume_allowed: true }), false);
+    }
+  }
+});
+
 test("protocol setup keeps its API stage while displaying payment preparation", () => {
   assert.equal(PROTOCOL_STAGE_LABELS.setup, "支付方式准备");
   assert.equal(PROTOCOL_STAGE_LABELS.sync, "付款状态同步");
@@ -229,21 +241,20 @@ test("card validation rejects invalid months and partial years before an API cal
 });
 
 
-test("Stripe input mode remains available without the server raw-card form", () => {
+test("Team payment panel renders the server card form with no Stripe element or mode switch", () => {
   const html = renderToStaticMarkup(<MantineProvider><form><ProtocolPayPanel orderId={order.id}
-    browserPayment country="DE" sessionEmail="fixture@example.invalid" amount="20" currency="usd"
-    publishableKey="pk_test_fixture" checkoutUrl={order.checkout_url} pmMode="stripe" /></form></MantineProvider>);
-  assert.ok(html.includes("输入框模式"));
-  assert.ok(!html.includes("plus-protocol-pay-panel"));
-  assert.ok(!html.includes('data-testid="protocol-card-number"'));
-  assert.ok(!html.includes("协议支付"));
-  assert.ok(!html.includes("指定代理"));
-  assert.ok(!html.includes("默认从五个免税州"));
-  assert.ok(html.includes('value="DE"'));
+    country="DE" sessionEmail="fixture@example.invalid" amount="20" currency="usd"
+    checkoutUrl={order.checkout_url} /></form></MantineProvider>);
+  assert.ok(html.includes("协议提交"));
+  assert.ok(!html.includes("输入框模式"));
+  assert.ok(!html.includes("Stripe 输入框"));
+  assert.ok(!html.includes("支付方式"));
+  assert.ok(!html.includes("<iframe"));
+  assert.ok(!html.includes('data-testid="plus-protocol-pay-panel"'));
+  assert.ok(html.includes("卡号"));
+  assert.ok(html.includes("CVC"));
   assert.ok(html.includes("随机生成地址"));
-  assert.ok(html.includes('data-testid="random-billing-address"'));
   assert.ok(html.includes("账单国家独立于订单地区"));
-  assert.ok(!html.includes("readonly"));
   assert.ok(html.includes("确认支付"));
 });
 

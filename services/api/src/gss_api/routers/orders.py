@@ -9,9 +9,9 @@ import logging
 import re
 import time
 from decimal import Decimal
-from typing import Optional
+from typing import Annotated, Any, Optional
 
-from fastapi import APIRouter, Header, HTTPException, status
+from fastapi import APIRouter, Header, HTTPException, Response, status
 from pydantic import BaseModel, Field
 
 from gss_contracts import (
@@ -26,15 +26,15 @@ from gss_contracts import (
     Plan,
 )
 from gss_contracts.errors import DomainError, ErrorCode
+from gss_checkout.team_billing import TeamBilling
 from gss_core.config import load_settings, use_fake_adapters
 from gss_core.countries import is_supported, normalize_country
-from gss_core.hosted import TeamHostedClient
 from gss_core.plus_protocol import PlusProtocol
 from gss_core.plus_har_protocol import PlusHarProtocol
 from gss_core.stripe_protocol import StripeProtocol, PaymentOutcome
 from gss_core.proxies import align_proxy_region, configured_proxy, session_proxy
 from gss_core.redaction import redact_sensitive
-from gss_core.chatgpt import ChatGPTClient, clamp_team_seats
+from gss_core.chatgpt import ChatGPTClient, _processor_from_checkout_url
 from gss_core.session_token import (
     email_from_access_token,
     parse_session,
@@ -43,7 +43,6 @@ from gss_core.session_token import (
 from gss_core.vault import OrderSecrets, vault
 from gss_core.saved_cards import verification_session
 from gss_orchestrator.pipeline import apply_payment_result, assert_deliverable
-from gss_payment.adapter import hosted_payment_result
 
 from ..runtime import build_pipeline
 from ..schemas import (
@@ -55,15 +54,14 @@ from ..schemas import (
     OrderOut,
     OrderPayRequest,
     SubscriptionOut,
-    TeamPrepareRequest,
-    TeamQuoteRequest,
 )
 from ..store import store
+from ..team_orders import create_team_order, lookup_team_attempt, restore_team_order, verify_team_order
 from .events import notify_order_update
 
 router = APIRouter(prefix="/api", tags=["orders"])
 logger = logging.getLogger("gss.orders")
-_team_locks: dict[str, asyncio.Lock] = {}
+_order_locks: dict[str, asyncio.Lock] = {}
 
 
 def _assert_saved_card_resolved(secrets: OrderSecrets) -> None:
@@ -134,6 +132,7 @@ def _to_out(order: Order) -> OrderOut:
         next_action=view.next_action,
         subscription=subscription,
         checkout_kind=view.checkout_kind,
+        team_quote=view.team_quote,
         seat_quantity=view.seat_quantity,
         workspace_name=view.workspace_name,
         promo_code=view.promo_code,
@@ -168,7 +167,7 @@ def _is_proxy_error(exc: Exception) -> bool:
     return any(k in str(exc) for k in _PROXY_ERR_HINTS)
 
 
-async def _create_checkout_with_retry(pipeline, *, proxy: str, **kwargs):
+async def _create_checkout_with_retry(pipeline, *, proxy: str, max_proxy_attempts: int = 3, **kwargs):
     """出口代理断连时换 SID 重试建单。
 
     返回 (checkout, 实际使用的 proxy)。调用方必须把返回的 proxy 存进 vault，
@@ -178,7 +177,7 @@ async def _create_checkout_with_retry(pipeline, *, proxy: str, **kwargs):
 
     current = proxy
     last: Exception | None = None
-    for attempt in range(3):
+    for attempt in range(max_proxy_attempts):
         try:
             checkout = await pipeline.create_checkout(proxy=current, **kwargs)
             return checkout, current
@@ -188,7 +187,7 @@ async def _create_checkout_with_retry(pipeline, *, proxy: str, **kwargs):
             if not _is_proxy_error(exc):
                 raise
             last = exc
-            if attempt == 2:
+            if attempt == max_proxy_attempts - 1:
                 break
             logger.info("checkout_proxy_retry attempt=%d", attempt + 1)
             current = rotate_proxy_sid(current) if current else current
@@ -196,6 +195,24 @@ async def _create_checkout_with_retry(pipeline, *, proxy: str, **kwargs):
     raise last if last else DomainError(
         ErrorCode.CHECKOUT_UPSTREAM_ERROR, "建单重试失败"
     )
+
+
+@router.get("/team-billing")
+async def team_billing_capability() -> dict[str, bool]:
+    return {"available": TeamBilling.configured() is not None}
+
+
+@router.get("/team-billing/order", response_model=OrderOut)
+async def get_team_attempt(
+    response: Response,
+    idempotency_key: Annotated[Optional[str], Header(alias="Idempotency-Key")] = None,
+) -> OrderOut:
+    headers = {"Cache-Control": "private, no-store", "Vary": "Idempotency-Key"}
+    order = await lookup_team_attempt(idempotency_key)
+    if order is None:
+        raise HTTPException(404, "尚未找到本次 Team 建单记录", headers=headers)
+    response.headers.update(headers)
+    return _to_out(order)
 
 
 @router.post(
@@ -206,10 +223,14 @@ async def _create_checkout_with_retry(pipeline, *, proxy: str, **kwargs):
 )
 async def create_order(
     payload: OrderCreateRequest,
-    idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
+    idempotency_key: Annotated[Optional[str], Header(alias="Idempotency-Key")] = None,
 ) -> OrderOut:
+    if payload.plan == Plan.TEAM.value:
+        return _to_out(await create_team_order(payload, idempotency_key))
     existing = store.find_by_idempotency(idempotency_key)
     if existing is not None:
+        if existing.plan is Plan.TEAM:
+            raise HTTPException(409, "此幂等键已用于 Team 订单")
         return _to_out(existing)
 
     try:
@@ -232,14 +253,22 @@ async def create_order(
     if mode.billing_mode is BillingMode.PROMO and not load_settings().enable_promo_mode:
         raise _error(status.HTTP_400_BAD_REQUEST, ErrorCode.COMPLIANCE_BLOCKED, "促销模式尚未启用")
 
-    if mode.account_source is AccountSource.CUSTOMER_SESSION and not payload.session:
+    login_session = None
+    if payload.session_login_id:
+        from ..session_logins import resolve_session
+        try:
+            login_session = resolve_session(payload.session_login_id, normalize_country(payload.billing_country))
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from None
+
+    if mode.account_source is AccountSource.CUSTOMER_SESSION and not payload.session and login_session is None:
         raise _error(
             status.HTTP_401_UNAUTHORIZED,
             ErrorCode.INVALID_SESSION,
             "请粘贴 ChatGPT session",
         )
 
-    raw_session = (payload.session or "").strip()
+    raw_session = login_session.session if login_session is not None else (payload.session or "").strip()
     try:
         bundle = parse_session_bundle(raw_session)
     except ValueError as exc:
@@ -250,9 +279,8 @@ async def create_order(
         raise _error(status.HTTP_400_BAD_REQUEST, ErrorCode.COMPLIANCE_BLOCKED, f"不支持的地区: {payload.billing_country}")
     
     # 换 token 与后续提链、支付共用同一个出口（同一 sid），所以只算一次。
-    exit_proxy = align_proxy_region(
-        session_proxy("checkout", country) or configured_proxy("checkout"),
-        country,
+    exit_proxy = login_session.proxy if login_session is not None else align_proxy_region(
+        session_proxy("checkout", country) or configured_proxy("checkout"), country,
     )
 
     # 只粘贴了 session token：先用本单出口换 accessToken，再按完整 session 继续。
@@ -278,6 +306,7 @@ async def create_order(
             "deviceId": client.device_id,
             "sessionId": client.oai_session_id,
             "cookies": client.extra_cookies,
+            "fingerprint": dict(client.fingerprint),
         })
         logger.info("已从 session token 换取 accessToken")
 
@@ -289,15 +318,6 @@ async def create_order(
     promo_code = str(payload.promo_code or "").strip()
     promo_campaign_id = str(payload.promo_campaign_id or "").strip()
     interval = "year" if str(payload.price_interval or "").lower() == "year" else "month"
-    if plan is Plan.TEAM:
-        if payload.seat_quantity is None:
-            raise _error(status.HTTP_400_BAD_REQUEST, ErrorCode.COMPLIANCE_BLOCKED, "Team 需要填写席位，最少 2 人")
-        try:
-            seats = clamp_team_seats(payload.seat_quantity)
-        except ValueError as exc:
-            raise _error(status.HTTP_400_BAD_REQUEST, ErrorCode.COMPLIANCE_BLOCKED, str(exc))
-        if not workspace:
-            workspace = "Team Workspace"
 
     order = Order(
         idempotency_key=idempotency_key or "",
@@ -324,6 +344,7 @@ async def create_order(
         checkout, exit_proxy = await _create_checkout_with_retry(
             pipeline,
             proxy=exit_proxy or "",
+            max_proxy_attempts=1 if login_session is not None else 3,
             session=raw_session,
             plan=plan,
             billing_country=country,
@@ -350,6 +371,9 @@ async def create_order(
     _s = vault.get(order.id)
     if _s is not None:
         _s.proxy = exit_proxy or ""
+        refreshed_session = getattr(checkout, "refreshed_session", None)
+        if refreshed_session:
+            _s.session = refreshed_session
         vault.put(order.id, _s)
 
     view = store.view(order.id)
@@ -360,14 +384,10 @@ async def create_order(
     view.billing = dict(checkout.billing or {})
     view.amount = str(checkout.amount) if checkout.amount is not None else None
     view.currency = checkout.currency
-    view.checkout_kind = checkout.checkout_kind or ("hosted" if plan is Plan.TEAM else "custom")
+    view.checkout_kind = checkout.checkout_kind or "custom"
     view.confirm_return_url = checkout.confirm_return_url or None
     view.promo_code = promo_code or None
     view.promo_campaign_id = promo_campaign_id or None
-    if plan is Plan.TEAM:
-        view.seat_quantity = seats
-        view.workspace_name = workspace
-        view.price_interval = interval
     order.amount = checkout.amount
     secrets = vault.get(order.id)
     if secrets is not None:
@@ -410,235 +430,13 @@ async def _mark_delivered(order_id: str) -> None:
     await notify_order_update(order_id, OrderStatus.DELIVERED, {"payment_confirmed": True})
 
 
-def _team_client(secrets: OrderSecrets, country: str = "") -> ChatGPTClient:
-    """Build a client for this order, optionally exiting from the billing country.
-
-    支付出口必须与创建结账时完全一致：Stripe 把 checkout session 绑定在
-    创建时的出口上，按账单国家重新对齐会换掉 IP，导致验证码/风控判定异常。
-    country 参数保留仅为兼容既有调用方，不再参与出口选择。
-    """
-    client = ChatGPTClient.from_raw_session(secrets.session, proxy=secrets.proxy or None)
-    client.timeout = 30.0
-    return client
-
-
-def _team_quote(view, context: dict) -> None:
-    code = context["currency"].upper()
-    zero = {"BIF", "CLP", "DJF", "GNF", "JPY", "KMF", "KRW", "MGA", "PYG", "RWF", "UGX", "VND", "VUV", "XAF", "XOF", "XPF"}
-    divisor = 1 if code in zero else 100
-    view.amount = str(Decimal(context["amount_minor"]) / divisor)
-    view.currency = code
-    view.quote_error = None
-
-
-@router.post("/orders/{order_id}/team/quote", response_model=OrderOut)
-async def quote_team(order_id: str, payload: TeamQuoteRequest) -> OrderOut:
-    async with _team_locks.setdefault(order_id, asyncio.Lock()):
-        order = store.get_order(order_id)
-        if order is None or order.plan is not Plan.TEAM:
-            raise HTTPException(404, "Team 订单不存在")
-        if order.status is not OrderStatus.AWAITING_PAYMENT:
-            raise HTTPException(409, "支付已提交，请查询支付状态")
-        secrets = vault.get(order_id)
-        if secrets is None:
-            raise _error(401, ErrorCode.SESSION_EXPIRED, "session 已过期")
-        view = store.view(order_id)
-        if use_fake_adapters():
-            return _to_out(order)
-        billing = {k: v.strip() for k, v in payload.billing.model_dump().items()} if payload.billing else None
-        if billing:
-            billing["country"] = billing["country"].upper()
-            if not is_supported(billing["country"]):
-                raise HTTPException(400, "不支持的支付账单国家")
-        started = time.monotonic()
-        client = _team_client(secrets)
-        try:
-            quote = await asyncio.to_thread(TeamHostedClient(client).quote,
-                session_id=secrets.checkout_session_id, key=secrets.publishable_key,
-                billing=billing, currency=view.currency or "", browser_locale=payload.browser_locale,
-                browser_timezone=payload.browser_timezone)
-            _team_quote(view, quote)
-            logger.info("team_quote_ok id=%s amount=%s currency=%s elapsed=%.2f",
-                        order_id, view.amount, view.currency, time.monotonic() - started)
-        except DomainError as exc:
-            view.quote_error = exc.message
-            logger.warning("team_quote_failed id=%s code=%s elapsed=%.2f error=%s", order_id,
-                           exc.code.value, time.monotonic() - started, redact_sensitive(exc.message)[:160])
-        except Exception as exc:
-            view.quote_error = "读取 Stripe 报价时连接中断，本步骤未提交付款确认"
-            logger.warning("team_quote_error id=%s type=%s elapsed=%.2f", order_id, type(exc).__name__,
-                           time.monotonic() - started)
-        finally:
-            client.close()
-        return _to_out(order)
-
-
-@router.post("/orders/{order_id}/team/prepare", tags=["orders"])
-async def prepare_team(order_id: str, payload: TeamPrepareRequest) -> dict:
-    async with _team_locks.setdefault(order_id, asyncio.Lock()):
-        order = store.get_order(order_id)
-        if order is None or order.plan is not Plan.TEAM:
-            raise HTTPException(404, "Team 订单不存在")
-        if order.status is not OrderStatus.AWAITING_PAYMENT:
-            raise HTTPException(409, "已提交的订单请查询支付状态，不要重新提交")
-        secrets = vault.get(order_id)
-        if secrets is None:
-            raise _error(401, ErrorCode.SESSION_EXPIRED, "session 已过期")
-        billing = {k: v.strip() for k, v in payload.billing.model_dump().items()}
-        billing["country"] = billing["country"].upper()
-        if not is_supported(billing["country"]):
-            raise HTTPException(400, "不支持的支付账单国家")
-        if use_fake_adapters():
-            context = {"context_id": "fixture-context", "session_id": secrets.checkout_session_id,
-                "publishable_key": secrets.publishable_key, "eid": "NA", "amount_minor": 115000,
-                "currency": "egp", "billing": billing, "prepared_at": time.time(),
-                "checkout_config_id": "fixture-config", "elements_session_id": "elements_fixture",
-                "client_session_id": "fixture-client", "guid": "fixture-guid", "muid": "fixture-muid", "sid": "fixture-sid",
-                "passive_captcha": {}}
-        else:
-            started = time.monotonic()
-            client = _team_client(secrets)
-            try:
-                context = await asyncio.to_thread(TeamHostedClient(client).prepare,
-                    session_id=secrets.checkout_session_id, key=secrets.publishable_key, billing=billing,
-                    currency=store.view(order_id).currency or "", browser_locale=payload.browser_locale,
-                    browser_timezone=payload.browser_timezone,
-                    on_quote=lambda quote: _team_quote(store.view(order_id), quote))
-                logger.info("team_prepare_ok id=%s amount=%s currency=%s elapsed=%.2f",
-                            order_id, store.view(order_id).amount, store.view(order_id).currency,
-                            time.monotonic() - started)
-            except DomainError as exc:
-                store.view(order_id).last_error = exc.message
-                logger.warning("team_prepare_failed id=%s code=%s elapsed=%.2f confirm_submitted=False error=%s",
-                               order_id, exc.code.value, time.monotonic() - started,
-                               redact_sensitive(exc.message)[:160])
-                raise _from_domain(exc)
-            finally:
-                client.close()
-        secrets.team_context = context
-        secrets.billing = billing
-        vault.put(order_id, secrets)
-        view = store.view(order_id)
-        view.billing = billing
-        view.last_error = None
-        _team_quote(view, context)
-        return {"order": _to_out(order).model_dump(), "context": {k: context[k] for k in (
-            "context_id", "session_id", "publishable_key", "eid", "amount_minor", "currency",
-            "checkout_config_id", "elements_session_id", "client_session_id", "guid", "muid", "sid",
-            "passive_captcha", "customer_email") if k in context}}
-
-
-async def _solve_challenge(order_id: str, secrets, view):
-    """Solve the stored intent challenge and return the refreshed payment result."""
-    from gss_core.captcha import solve_hcaptcha, verify_challenge
-    from gss_core.config import load_settings
-    from gss_payment.adapter import hosted_payment_result as _hosted_result
-    settings = load_settings()
-    action = view.next_action or {}
-    logger.info("challenge_solve_start id=%s key=%s proxy=%s", order_id,
-                bool(settings.captcha_api_key), bool(secrets.proxy))
-    if not settings.captcha_api_key:
-        logger.warning("challenge_solve_skipped id=%s reason=no_api_key", order_id)
-        return None
-    challenge = {k: str(action.get(k) or "") for k in ("site_key", "rqdata", "verification_url")}
-    if not challenge.get("site_key"):
-        return None
-    intent_id = str(action.get("payment_intent_id") or "")
-    client_secret = str(action.get("client_secret") or "")
-    if not intent_id.startswith("pi_") or not client_secret.startswith("pi_"):
-        return None
-    billing_country = str((getattr(view, "billing", {}) or {}).get("country") or "").upper()
-    client = _team_client(secrets, billing_country)
-    started = time.monotonic()
-    try:
-        agent = ""
-        try:
-            agent = str(client.stripe_http.headers.get("User-Agent") or "")
-        except Exception:
-            agent = ""
-        token = await asyncio.to_thread(solve_hcaptcha, httpx.Client(timeout=40), challenge,
-                                        api_key=settings.captcha_api_key, api_url=settings.captcha_api_url,
-                                        proxy=secrets.proxy or "", user_agent=agent)
-        verified = await asyncio.to_thread(verify_challenge, client.stripe_http, intent_id=intent_id,
-                                           client_secret=client_secret, token=token,
-                                           publishable_key=secrets.publishable_key,
-                                           api_version="2026-03-25.dahlia")
-        logger.info("challenge_solved id=%s elapsed=%.1f status=%s", order_id,
-                    time.monotonic() - started, verified.get("status"))
-        result = _hosted_result({"payment_intent": verified}, secrets.checkout_session_id,
-                                view.checkout_url or "")
-        view.next_action = None if result.status.value in {"succeeded", "declined"} else result.next_action
-        return result
-    except Exception as exc:
-        logger.warning("challenge_solve_failed id=%s type=%s", order_id, type(exc).__name__)
-        return None
-    finally:
-        client.close()
-
-
-@router.post("/orders/{order_id}/team/poll", response_model=OrderOut)
-async def poll_team(order_id: str) -> OrderOut:
-    async with _team_locks.setdefault(order_id, asyncio.Lock()):
-        order = store.get_order(order_id)
-        if order is None or order.plan is not Plan.TEAM:
-            raise HTTPException(404, "Team 订单不存在")
-        if order.status in {OrderStatus.DELIVERED, OrderStatus.FAILED, OrderStatus.REJECTED}:
-            return _to_out(order)
-        secrets = vault.get(order_id)
-        if secrets is None:
-            raise _error(401, ErrorCode.SESSION_EXPIRED, "session 已过期")
-        client = _team_client(secrets)
-        try:
-            payload = await asyncio.to_thread(TeamHostedClient(client).poll,
-                session_id=secrets.checkout_session_id, key=secrets.publishable_key)
-        except DomainError as exc:
-            raise _from_domain(exc)
-        finally:
-            client.close()
-        result = hosted_payment_result(payload, secrets.checkout_session_id, store.view(order_id).checkout_url or "")
-        view = store.view(order_id)
-        # Complete Stripe's intent challenge here: solving is slow, so it runs during poll
-        # instead of inside the pay request where the gateway would time out.
-        logger.info("team_poll_result id=%s result=%s has_next_action=%s challenge=%s",
-                    order_id, result.status.value, bool(view.next_action),
-                    str((view.next_action or {}).get("challenge_type") or ""))
-        # Stripe's poll payload reports "processing" while the challenge is still open,
-        # so trigger on the stored challenge instead of the polled status.
-        pending = view.next_action or {}
-        if (pending.get("challenge_type") == "intent_confirmation_challenge"
-                and result.status.value not in {"succeeded", "declined"}):
-            solved = await _solve_challenge(order_id, secrets, view)
-            if solved is not None:
-                result = solved
-        if result.status.value == "succeeded":
-            if order.status in {OrderStatus.AWAITING_PAYMENT, OrderStatus.REQUIRES_ACTION, OrderStatus.UNKNOWN}:
-                store.update_status(order_id, OrderStatus.PAYING)
-            if order.status is OrderStatus.PAYING:
-                store.update_status(order_id, OrderStatus.VERIFYING)
-            view.next_action = None
-            await _mark_delivered(order_id)
-        elif result.status.value == "declined":
-            store.update_status(order_id, OrderStatus.FAILED)
-            view.last_error = result.message
-            view.next_action = None
-            await notify_order_update(order_id, OrderStatus.FAILED)
-        elif result.status.value == "requires_action":
-            if order.status is OrderStatus.AWAITING_PAYMENT:
-                store.update_status(order_id, OrderStatus.PAYING)
-            store.update_status(order_id, OrderStatus.REQUIRES_ACTION)
-            view.next_action = result.next_action
-            view.last_error = result.message
-        # Pending poll responses must not erase an earlier challenge/client_secret.
-        return _to_out(order)
-
-
 @router.post(
     "/orders/{order_id}/pay",
     response_model=OrderOut,
     responses={400: {"model": ErrorOut}, 401: {"model": ErrorOut}, 404: {"model": ErrorOut}},
 )
 async def pay_order(order_id: str, payload: OrderPayRequest) -> OrderOut:
-    async with _team_locks.setdefault(order_id, asyncio.Lock()):
+    async with _order_locks.setdefault(order_id, asyncio.Lock()):
         return await _pay_order(order_id, payload)
 
 
@@ -646,6 +444,8 @@ async def _pay_order(order_id: str, payload: OrderPayRequest) -> OrderOut:
     order = store.get_order(order_id)
     if order is None:
         raise _error(status.HTTP_404_NOT_FOUND, ErrorCode.COMPLIANCE_BLOCKED, "订单不存在")
+    if order.plan is Plan.TEAM:
+        raise HTTPException(409, "请在该 Team 订单的官方结账页付款")
     if order.status in {OrderStatus.DELIVERED, OrderStatus.ACTIVE}:
         return _to_out(order)
     if order.status is not OrderStatus.AWAITING_PAYMENT:
@@ -654,59 +454,11 @@ async def _pay_order(order_id: str, payload: OrderPayRequest) -> OrderOut:
     if secrets is None:
         raise _error(status.HTTP_401_UNAUTHORIZED, ErrorCode.SESSION_EXPIRED, "session 已过期，请重新提交")
     _assert_saved_card_resolved(secrets)
-
-    if order.plan is Plan.TEAM and not use_fake_adapters():
-        context = secrets.team_context
-        address = {k: v.strip() for k, v in payload.billing.model_dump().items()} if payload.billing else dict(secrets.billing)
-        address["country"] = address.get("country", "").upper()
-        address.setdefault("email", "")
-        if not context or context.get("context_id") != payload.team_context_id:
-            raise HTTPException(409, "Team 会话上下文不匹配，请重新初始化")
-        if time.time() - context["prepared_at"] > 600 or address != context["billing"]:
-            raise HTTPException(409, "Team 账单或会话已变更，请重新初始化")
-        # Server-side card submission acquires its own pm_ and may run without a browser captcha token.
-        if (payload.card is None and context.get("passive_captcha", {}).get("site_key")
-                and not payload.passive_captcha_token):
-            raise HTTPException(400, "请先完成当前会话的 Stripe 验证")
-
-        if payload.card is not None:
-            if payload.payment_method_token:
-                raise HTTPException(400, "卡号与 payment_method 只能二选一")
-            started = time.monotonic()
-            client = _team_client(secrets, address.get("country", ""))
-            try:
-                pm_id = await asyncio.to_thread(
-                    TeamHostedClient(client).tokenize,
-                    card=payload.card.model_dump(), billing=address,
-                    publishable_key=secrets.publishable_key, session_id=secrets.checkout_session_id,
-                    checkout_config_id=context.get("checkout_config_id", ""),
-                    device={"guid": context.get("guid", ""), "muid": context.get("muid", ""),
-                            "sid": context.get("sid", ""),
-                            "client_session_id": context.get("client_session_id", "")},
-                    captcha_token=payload.passive_captcha_token or "",
-                )
-                logger.info("team_tokenize_ok id=%s elapsed=%.2f", order_id, time.monotonic() - started)
-            except DomainError as exc:
-                logger.warning("team_tokenize_failed id=%s code=%s elapsed=%.2f error=%s", order_id,
-                               exc.code.value, time.monotonic() - started,
-                               redact_sensitive(exc.message)[:160])
-                raise _from_domain(exc)
-            finally:
-                client.close()
-            payload = payload.model_copy(update={"payment_method_token": pm_id})
-
     if payload.billing is not None:
         custom = {k: v.strip() for k, v in payload.billing.model_dump().items()}
         custom["country"] = custom["country"].upper()
         # order.billing_country 是创建结账的地区（决定币种）；
         # custom.country 是支付账单国家，独立用于 PaymentMethod 和 Stripe tax_region。
-        if order.plan is Plan.TEAM:
-            if not is_supported(custom["country"]):
-                raise _error(
-                    status.HTTP_400_BAD_REQUEST,
-                    ErrorCode.BILLING_COUNTRY_MISMATCH,
-                    f"不支持的账单国家: {custom['country']}",
-                )
         secrets.billing = custom
         vault.put(order_id, secrets)
 
@@ -728,11 +480,11 @@ async def _pay_order(order_id: str, payload: OrderPayRequest) -> OrderOut:
             approve_proxy=secrets.proxy or None,
             billing=secrets.billing or None,
             plan=str(order.plan), team_context=secrets.team_context,
+            checkout_kind=view.checkout_kind,
             passive_captcha_token=payload.passive_captcha_token, rv_timestamp=payload.rv_timestamp,
         )
     except DomainError as exc:
-        uncertain = order.plan is Plan.TEAM and exc.code is ErrorCode.PAYMENT_UNKNOWN_STATE
-        failed_status = OrderStatus.UNKNOWN if uncertain else OrderStatus.FAILED
+        failed_status = OrderStatus.FAILED
         store.update_status(order_id, failed_status)
         view.last_error = exc.message
         logger.info(
@@ -761,9 +513,7 @@ async def _pay_order(order_id: str, payload: OrderPayRequest) -> OrderOut:
     # SSE 通知：支付状态更新
     await notify_order_update(order_id, new_status, {"payment_status": payment.status.value})
 
-    if new_status is OrderStatus.VERIFYING and order.plan is Plan.TEAM:
-        await _mark_delivered(order_id)
-    elif new_status is OrderStatus.VERIFYING:
+    if new_status is OrderStatus.VERIFYING:
         # 业务规则：扣款成功即视为开通成功。订阅查询只作为附带信息，失败或尚未生效都不影响结果。
         try:
             info = await pipeline.verify(session=secrets.session)
@@ -779,15 +529,19 @@ async def _pay_order(order_id: str, payload: OrderPayRequest) -> OrderOut:
     response_model=OrderOut,
     responses={401: {"model": ErrorOut}, 404: {"model": ErrorOut}},
 )
-async def verify_order(order_id: str, paid: bool = False) -> OrderOut:
+async def verify_order(
+    order_id: str, paid: bool = False,
+    idempotency_key: Annotated[Optional[str], Header(alias="Idempotency-Key")] = None,
+) -> OrderOut:
     order = store.get_order(order_id)
     if order is None:
-        raise _error(status.HTTP_404_NOT_FOUND, ErrorCode.COMPLIANCE_BLOCKED, "订单不存在")
+        restored = await restore_team_order(order_id, idempotency_key)
+        if restored is None:
+            raise _error(status.HTTP_404_NOT_FOUND, ErrorCode.COMPLIANCE_BLOCKED, "订单不存在")
+        return _to_out(restored)
     if order.status in {OrderStatus.ACTIVE, OrderStatus.DELIVERED}:
         return _to_out(order)
-    if order.plan is Plan.TEAM and not use_fake_adapters():
-        return await poll_team(order_id)
-    async with _team_locks.setdefault(order_id, asyncio.Lock()):
+    async with _order_locks.setdefault(order_id, asyncio.Lock()):
         return await _verify_order(order_id, paid=paid)
 
 
@@ -795,6 +549,8 @@ async def _verify_order(order_id: str, paid: bool = False) -> OrderOut:
     order = store.get_order(order_id)
     if order is None:
         raise _error(404, ErrorCode.COMPLIANCE_BLOCKED, "订单不存在")
+    if order.plan is Plan.TEAM:
+        return _to_out(await verify_team_order(order))
     if order.status in {OrderStatus.ACTIVE, OrderStatus.DELIVERED}:
         return _to_out(order)
     secrets = vault.get(order_id)
@@ -862,7 +618,7 @@ async def _verify_order(order_id: str, paid: bool = False) -> OrderOut:
     elif paid:
         await _mark_delivered(order_id)
     else:
-        view.last_error = "订阅尚未生效。若是 Team 长链,请先打开链接完成支付再查询。"
+        view.last_error = "订阅尚未生效，请稍后重试查询。"
         # SSE 通知：验证失败
         current_status = store.get_order(order_id)
         if current_status:
@@ -875,8 +631,10 @@ async def _verify_order(order_id: str, paid: bool = False) -> OrderOut:
     response_model=OrderOut,
     responses={404: {"model": ErrorOut}},
 )
-async def get_order(order_id: str) -> OrderOut:
-    order = store.get_order(order_id)
+async def get_order(
+    order_id: str, idempotency_key: Annotated[Optional[str], Header(alias="Idempotency-Key")] = None,
+) -> OrderOut:
+    order = store.get_order(order_id) or await restore_team_order(order_id, idempotency_key)
     if order is None:
         raise _error(status.HTTP_404_NOT_FOUND, ErrorCode.COMPLIANCE_BLOCKED, "订单不存在")
     return _to_out(order)
@@ -940,19 +698,19 @@ class ProtocolPayOut(BaseModel):
                409: {"model": ErrorOut}, 502: {"model": ErrorOut}},
 )
 async def pay_order_protocol(order_id: str, payload: ProtocolPayRequest) -> ProtocolPayOut:
-    async with _team_locks.setdefault(order_id, asyncio.Lock()):
+    async with _order_locks.setdefault(order_id, asyncio.Lock()):
         return await _pay_order_protocol(order_id, payload)
 
 
 async def _pay_order_protocol(order_id: str, payload: ProtocolPayRequest) -> ProtocolPayOut:
     """纯 HTTP 协议完成 Stripe Checkout 支付，不需要浏览器。
 
-    链路：指纹注册 → init → elements/sessions → 逐字段地址
-          → hCaptcha(passive + challenge) → payment_methods → confirm → poll
     """
     order = store.get_order(order_id)
     if order is None:
         raise _error(status.HTTP_404_NOT_FOUND, ErrorCode.COMPLIANCE_BLOCKED, "订单不存在")
+    if order.plan is Plan.TEAM:
+        raise HTTPException(409, "请在该 Team 订单的官方结账页付款")
     if order.status is not OrderStatus.AWAITING_PAYMENT:
         raise HTTPException(409, "支付已提交，请查询订单状态，不要重复确认")
 

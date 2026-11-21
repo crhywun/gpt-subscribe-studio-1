@@ -120,14 +120,16 @@ def test_verify_posts_token_with_client_secret():
     assert "_stripe_version=2026-03-25.dahlia" in body
 
 
-def test_verify_includes_ekey_when_present():
+def test_verify_includes_ekey_when_present(monkeypatch):
+    monkeypatch.setenv("GSS_SEND_CAPTCHA_KEY", "1")
     http = HTTP([{"status": "succeeded"}])
     verify_challenge(http, intent_id="pi_fixture", client_secret="pi_fixture_secret_x",
                      token="P1_token", publishable_key="pk_live_x",
                      api_version="2025-03-31.basil", ekey="ek_live_fixture")
     body = http.calls[0]["data"]
-    # hCaptcha hands back an ekey; Stripe.js forwards it as captcha_response_key.
-    assert "captcha_response_key=ek_live_fixture" in body
+    # Captured outbound field; the iframe-only name caused parameter_unknown.
+    assert "challenge_response_ekey=ek_live_fixture" in body
+    assert "captcha_response_key=" not in body
 
 
 def test_verify_omits_ekey_when_empty():
@@ -135,6 +137,7 @@ def test_verify_omits_ekey_when_empty():
     verify_challenge(http, intent_id="pi_fixture", client_secret="pi_fixture_secret_x",
                      token="P1_token", publishable_key="pk_live_x",
                      api_version="2025-03-31.basil")
+    assert "challenge_response_ekey" not in http.calls[0]["data"]
     assert "captcha_response_key" not in http.calls[0]["data"]
 
 

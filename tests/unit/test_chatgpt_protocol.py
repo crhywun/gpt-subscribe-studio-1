@@ -603,18 +603,30 @@ def test_create_checkout_maps_team_seats_and_promo(monkeypatch: pytest.MonkeyPat
     )
     body = client._http.posts[0]["json"]
     assert body["plan_name"] == "chatgptteamplan"
-    assert body["checkout_ui_mode"] == "redirect"
+    assert body["entry_point"] == "team_workspace_purchase_modal"
+    assert body["checkout_ui_mode"] == "custom"
+    assert body["checkout_source"] == "chatgpt_web_merged"
+    assert body["supports_saved_payment_link"] is True
     assert body["team_plan_data"]["seat_quantity"] == 8
+    assert body["team_plan_data"]["seat_quantities"][0] == {"seat_type": "default", "quantity": 8}
+    assert body["team_plan_data"]["seat_quantities"][1] == {"seat_type": "prolite", "quantity": 0}
     assert body["team_plan_data"]["workspace_name"] == "Desk"
     assert body["promo_code"] == "TEAM50"
     assert body["billing_details"]["currency"] == "JPY"
-    assert created.checkout_kind == "hosted"
+    assert created.checkout_kind == "custom"
     assert created.publishable_key == "pk_test_liveish"
-    assert "pay.openai.com/c/pay/cs_test_1" in created.checkout_url
+    assert "chatgpt.com/checkout/openai_llc/cs_test_1" in created.checkout_url
+    update = next(x for x in client._http.posts if "/backend-api/payments/checkout/update" in x["url"])
+    assert update["json"]["seat_quantity"] == 8
+    assert update["json"]["seat_quantities"] == [
+        {"seat_type": "default", "quantity": 8},
+        {"seat_type": "prolite", "quantity": 0},
+    ]
+    assert update["json"]["price_interval"] == "month"
 
 
 class _NoKeyBootstrapHttp(_FakeHttp):
-    """托管长链兜底：bootstrap 拿不到公钥时，Team 仍返回长链，custom 必须报错。"""
+    """Custom checkout 没有公钥无法支付，必须报错。"""
 
     def get(self, url: str, **kwargs):
         if "stripe_client_bootstrap" in url:
@@ -635,14 +647,12 @@ def _mint_stub(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-def test_create_checkout_team_survives_missing_publishable_key(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_create_checkout_team_requires_publishable_key(monkeypatch: pytest.MonkeyPatch) -> None:
     _mint_stub(monkeypatch)
     client = ChatGPTClient.from_raw_session(_jwt("acct-nopk"))
     client._http = _NoKeyBootstrapHttp("", payload={"checkout_session_id": "cs_test_1"})
-    created = client.create_checkout(plan="team", country="US")
-    assert created.checkout_kind == "hosted"
-    assert created.publishable_key == ""
-    assert "pay.openai.com/c/pay/" in created.checkout_url
+    with pytest.raises(DomainError, match="Stripe 公钥"):
+        client.create_checkout(plan="team", country="US")
 
 
 def test_create_checkout_custom_without_publishable_key_raises(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -960,3 +970,65 @@ def test_decline_message_keeps_code_and_adds_advice() -> None:
 
 
 # Team Hosted currency/address regressions live in test_hosted_protocol.py.
+
+
+def test_backend_get_refreshes_session_and_retries_once_on_401():
+    """HAR：accounts/check 401 -> /api/auth/session -> 重试 200，不应直接判失效。"""
+    from gss_core.chatgpt import ChatGPTClient
+
+    class Resp:
+        def __init__(self, status):
+            self.status_code = status
+            self.text = "{}"
+            self.content = b"{}"
+
+        def json(self):
+            return {}
+
+    class Http:
+        def __init__(self):
+            self.calls = []
+
+        def get(self, url, **kwargs):
+            self.calls.append(url)
+            return Resp(401 if len(self.calls) == 1 else 200)
+
+    client = ChatGPTClient.__new__(ChatGPTClient)
+    client._http = Http()
+    client.timeout = 5.0
+    client._route_headers = lambda path: {}
+    client.refresh_session = lambda: True
+
+    response = client._get_with_session_retry("/backend-api/me")
+    assert response.status_code == 200
+    assert len(client.http.calls) == 2
+
+
+def test_backend_get_keeps_401_when_refresh_fails():
+    from gss_core.chatgpt import ChatGPTClient
+
+    class Resp:
+        status_code = 401
+        text = "{}"
+        content = b"{}"
+
+        def json(self):
+            return {}
+
+    class Http:
+        def __init__(self):
+            self.calls = 0
+
+        def get(self, url, **kwargs):
+            self.calls += 1
+            return Resp()
+
+    client = ChatGPTClient.__new__(ChatGPTClient)
+    client._http = Http()
+    client.timeout = 5.0
+    client._route_headers = lambda path: {}
+    client.refresh_session = lambda: False
+
+    response = client._get_with_session_retry("/backend-api/me")
+    assert response.status_code == 401
+    assert client.http.calls == 1

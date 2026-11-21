@@ -84,6 +84,23 @@ def _minor_bucket(bucket: Any, currency: str) -> Optional[Decimal]:
 
 
 def _currency_of(payload: Any, default: str) -> str:
+    """按权威字段顺序取币种。
+
+    不能盲目递归查找：checkout 响应里 ``subscription_conversion_context.currency``
+    是 USD（换算参考价），排在真正币种前面，会把 ₱1100 误标成 $1100。
+    """
+    if isinstance(payload, dict):
+        for holder in (payload, payload.get("checkout_session"), payload.get("session")):
+            if not isinstance(holder, dict):
+                continue
+            state = holder.get("checkout_state")
+            if isinstance(state, dict) and isinstance(state.get("currency"), str) and state["currency"].strip():
+                return state["currency"].strip().upper()
+            if isinstance(holder.get("currency"), str) and holder["currency"].strip():
+                return holder["currency"].strip().upper()
+        details = payload.get("billing_details")
+        if isinstance(details, dict) and isinstance(details.get("currency"), str) and details["currency"].strip():
+            return details["currency"].strip().upper()
     found = _find_string(payload, ("currency", "currency_code"), depth=0)
     return (found or default or "").strip().upper()
 
@@ -174,4 +191,13 @@ def _coerce(value: Any, currency: str, *, minor: bool) -> Optional[Decimal]:
     return None
 
 
-__all__ = ["quote_from_payload"]
+def minor_to_major(value: int, currency: str) -> Decimal:
+    """Convert an integer minor-unit claim exactly, using the checkout currency scale."""
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise ValueError("minor units must be an integer")
+    if currency.upper() in _ZERO_DECIMAL:
+        return Decimal(value)
+    return Decimal(f"{value}e-2")
+
+
+__all__ = ["minor_to_major", "quote_from_payload"]

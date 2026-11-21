@@ -175,9 +175,9 @@ def verify_challenge(
 ) -> Dict[str, Any]:
     """Post the solved token to Stripe's verify_challenge endpoint.
 
-    ekey 是 hCaptcha 随 token 一起下发的密钥，Stripe.js 的
-    VERIFY_CAPTCHA_CHALLENGE 会把它作为 captcha_response_key 一并回传
-    （见 js.stripe.com/v3/fingerprinted/js/hcaptcha-inner-*.js）。
+    The hCaptcha iframe passes an ekey to Stripe.js. The captured HTTP
+    verify_challenge request forwards it as challenge_response_ekey;
+    captcha_response_key is an iframe message field, not the HTTP parameter.
     """
     if not intent_id.startswith("pi_") or not client_secret.startswith("pi_"):
         raise DomainError(ErrorCode.PAYMENT_UNKNOWN_STATE, "缺少支付意图凭据，无法完成验证")
@@ -188,12 +188,10 @@ def verify_challenge(
         "key": publishable_key,
         "_stripe_version": api_version,
     }
-    # Stripe 的 verify_challenge 不接受 captcha_response_key：
-    #   实测返回 400 parameter_unknown: Received unknown parameter.
-    # 逐字段免费探测过 guid/muid/sid/eid/challenge_response_key 等 10 个候选，
-    # 全部 parameter_unknown —— 请求体只需要 challenge_response_token。
-    if ekey and os.environ.get("GSS_SEND_CAPTCHA_KEY") == "1":
-        body["captcha_response_key"] = ekey
+    # 2026-11-03 HAR entry 370: use the outbound Stripe field, preserving
+    # the ekey returned alongside this attempt's token.
+    if ekey:
+        body["challenge_response_ekey"] = ekey
     # HAR: verify_challenge is posted by Stripe.js, so its Origin is js.stripe.com —
     # unlike init/confirm/poll which post from pay.openai.com.
     headers = {"Origin": "https://js.stripe.com", "Referer": "https://js.stripe.com/",

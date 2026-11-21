@@ -12,7 +12,7 @@
 
 | 环节 | 现状 |
 |---|---|
-| 结账类型 | Plus 是 `custom checkout`，会话 id 是 `oaics_`；Team 是 `hosted`，`cs_live_` |
+| 结账类型 | Plus 是 `custom checkout`，会话 id 是 `oaics_` / `cs_live_`；Team 历史实现是 `hosted`，新版 Team 也已迁到 `cs_live_` custom |
 | `/pay-protocol` | `StripeProtocol.pay_from_url()` 用正则取 `cs_live_`，取不到直接 `ValueError` → 502 |
 | `/pay` 编排管线 | 需要 `payment_method_token`（`ctoken_` 或 `pm_`），前端不产 |
 | 卡在哪 | **没有代码在服务端为 Plus 造 `pm_`** |

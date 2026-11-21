@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
+
+from gss_checkout.team_billing import TeamQuote
 
 
 class ModeIn(BaseModel):
@@ -18,13 +20,21 @@ class OrderCreateRequest(BaseModel):
     plan: str
     billing_country: str
     mode: ModeIn = Field(default_factory=ModeIn)
-    session: Optional[str] = None
+    session: Optional[str] = Field(default=None, repr=False)
+    session_login_id: Optional[str] = Field(default=None, max_length=80)
     payment_method_token: Optional[str] = None
     promo_code: str = ""
     promo_campaign_id: str = ""
     workspace_name: str = ""
     seat_quantity: Optional[int] = None
     price_interval: str = "month"
+
+    @field_validator("seat_quantity", mode="before")
+    @classmethod
+    def team_integer_seats(cls, value: Any, info: ValidationInfo) -> Any:
+        if info.data.get("plan") == "team" and value is not None and type(value) is not int:
+            raise ValueError("Team 席位数须为整数")
+        return value
 
 
 class BillingIn(BaseModel):
@@ -54,18 +64,6 @@ class OrderPayRequest(BaseModel):
     card: Optional[CardIn] = None
 
 
-class TeamQuoteRequest(BaseModel):
-    billing: Optional[BillingIn] = None
-    browser_locale: str = Field(default="en-US", max_length=30)
-    browser_timezone: str = Field(default="UTC", max_length=80)
-
-
-class TeamPrepareRequest(BaseModel):
-    billing: BillingIn
-    browser_locale: str = Field(default="en-US", max_length=30)
-    browser_timezone: str = Field(default="UTC", max_length=80)
-
-
 class SubscriptionOut(BaseModel):
     active: bool
     expires_at: Optional[str] = None
@@ -89,6 +87,7 @@ class OrderOut(BaseModel):
     next_action: Optional[Dict[str, Any]] = None
     subscription: Optional[SubscriptionOut] = None
     checkout_kind: Optional[str] = None
+    team_quote: Optional[TeamQuote] = None
     seat_quantity: Optional[int] = None
     workspace_name: Optional[str] = None
     promo_code: Optional[str] = None

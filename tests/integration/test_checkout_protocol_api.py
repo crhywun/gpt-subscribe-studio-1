@@ -95,7 +95,10 @@ def flow(monkeypatch):
                 record("taxes", body=kwargs["json"])
                 assert kwargs["json"]["checkout_session_id"] == checkout_id
                 assert kwargs["json"]["billing_country"] == "US"
-                assert kwargs["json"]["currency"].lower() == "jpy"
+                assert kwargs["json"]["currency"] == "jpy", "taxes must send lowercase currency"
+                assert kwargs["json"]["checkout_email"] == "fixture@example.test"
+                assert set(kwargs["json"]["billing_address"]) == {
+                    "line1", "line2", "city", "state", "postal_code", "country"}
                 value = page()
                 if state.get("missing_total"): value["checkout_state"]["total"].pop("total")
                 return response({"checkout_session": value}, state.get("tax_http", 200))
@@ -426,3 +429,34 @@ def test_conflicting_currency_fields_never_become_a_valid_quote(minor):
     payload = {"billing_details":{"currency":"USD"},"checkout_state":{"currency":"JPY","total":{"total":{"minorUnitsAmount":minor}}}}
     with pytest.raises(DomainError):
         _checkout_quote(payload, "JPY")
+
+
+def test_taxes_body_matches_captured_contract():
+    from gss_core.chatgpt import _taxes_body
+    body = _taxes_body(
+        checkout_id="oaics_fixture", processor="openai_llc", currency="JPY",
+        billing={"name": "Fixture", "email": "fixture@example.test", "line1": "1 St", "line2": "",
+                 "city": "Portland", "state": "OR", "postal_code": "97211", "country": "US"},
+    )
+    assert body["currency"] == "jpy"
+    assert body["checkout_email"] == "fixture@example.test"
+    assert body["billing_address"] == {"line1": "1 St", "line2": "", "city": "Portland",
+                                       "state": "OR", "postal_code": "97211", "country": "US"}
+    assert body["tax_id"] is None
+
+
+def test_telemetry_attempt_survives_query_and_repeated_post_without_new_payment(flow):
+    from uuid import uuid4
+    from gss_api.checkout_telemetry import state_for
+    flow.state["after_confirm"] = "processing"
+    attempt_id = str(uuid4())
+    flow.body.update(attempt_id=attempt_id, document_id=str(uuid4()))
+    first = post(flow)
+    assert first["telemetry"]["attempt_id"] == attempt_id
+    assert get(flow)["telemetry"]["attempt_id"] == attempt_id
+    flow.body["attempt_id"] = str(uuid4())
+    assert post(flow)["telemetry"]["attempt_id"] == attempt_id
+    state = state_for(flow.oid)
+    accepted = [m for m in state._queues["metrics"] if m["payload"]["metric"] == "checkout.attempt.accepted"]
+    assert len(accepted) == 1
+    assert names(flow).count("token_create") == names(flow).count("pi_confirm") == 1

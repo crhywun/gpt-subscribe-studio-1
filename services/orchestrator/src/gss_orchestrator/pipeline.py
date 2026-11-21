@@ -106,6 +106,7 @@ class OrderPipeline:
         billing: Optional[Dict[str, str]] = None,
         plan: Optional[str] = None,
         team_context: Optional[Dict[str, Any]] = None,
+        checkout_kind: Optional[str] = None,
         passive_captcha_token: Optional[str] = None,
         rv_timestamp: Optional[str] = None,
     ) -> PaymentResult:
@@ -130,8 +131,9 @@ class OrderPipeline:
             session=session,
             checkout_session_id=checkout_session_id,
             publishable_key=publishable_key,
-            billing=billing, plan=plan, team_context=team_context,
-            passive_captcha_token=passive_captcha_token, rv_timestamp=rv_timestamp,
+             billing=billing, plan=plan, team_context=team_context,
+             checkout_kind=checkout_kind or "custom",
+             passive_captcha_token=passive_captcha_token, rv_timestamp=rv_timestamp,
         )
         return await self.deps.payment.pay(req)
 

@@ -89,84 +89,10 @@ def test_plus_campaign_id_is_carried_into_promo_checkout(monkeypatch) -> None:
     assert body["amount"] == "0.00"
 
 
-def test_team_hosted_checkout_requires_seats_and_returns_link() -> None:
-    store.clear()
-    client = TestClient(create_app())
-    missing = client.post(
-        "/api/orders",
-        json={
-            "plan": "team",
-            "billing_country": "JP",
-            "session": '{"accessToken":"fake-session"}',
-            "mode": {"account_source": "customer_session", "card_source": "customer"},
-        },
-    )
-    assert missing.status_code == 400
-    assert "席位" in missing.text
-
-    created = client.post(
-        "/api/orders",
-        json={
-            "plan": "team",
-            "billing_country": "JP",
-            "session": '{"accessToken":"fake-session"}',
-            "seat_quantity": 8,
-            "promo_code": "TEAM50",
-            "workspace_name": "Desk",
-            "mode": {"account_source": "customer_session", "card_source": "customer"},
-        },
-    )
-    assert created.status_code == 201, created.text
-    body = created.json()
-    assert body["status"] == "awaiting_payment"
-    assert body["checkout_kind"] == "hosted"
-    assert body["seat_quantity"] == 8
-    assert body["currency"] == "JPY"
-    assert body["amount"] == "200"
-    assert "pay.openai.com/c/pay/" in body["checkout_url"]
-
-    verified = client.post(f"/api/orders/{body['id']}/verify")
-    assert verified.status_code == 200, verified.text
-    assert verified.json()["status"] == "delivered"
 
 
-@pytest.mark.parametrize("payment_country,state", [("US", "OR"), ("JP", "Tokyo")])
-def test_team_egypt_checkout_preserves_currency_with_independent_billing(monkeypatch, payment_country, state) -> None:
-    """EG / EGP 创建 Team；支付地址的国家独立传到适配器，不改订单币种。"""
-    from gss_api.runtime import build_pipeline
-    pipeline = build_pipeline()
-    monkeypatch.setattr("gss_api.routers.orders.build_pipeline", lambda: pipeline)
-    store.clear()
-    client = TestClient(create_app())
-    created = client.post(
-        "/api/orders",
-        json={
-            "plan": "team", "billing_country": "EG", "session": '{"accessToken":"fake-session"}',
-            "seat_quantity": 2, "workspace_name": "Desk",
-            "mode": {"account_source": "customer_session", "card_source": "customer"},
-        },
-    )
-    assert created.status_code == 201, created.text
-    body = created.json()
-    assert body["checkout_kind"] == "hosted"
-    assert body["publishable_key"] == "pk_test_fake"
-    assert body["currency"] == "EGP"
-    assert pipeline.deps.checkout.calls[0].billing_country == "EG"
-    address = {"name": "Fixture User", "line1": "Fixture Street", "city": "Fixture City",
-               "state": state, "postal_code": "00000", "country": payment_country.lower()}
-    paid = client.post(f"/api/orders/{body['id']}/pay",
-                       json={"payment_method_token": "pm_fake", "billing": address})
-    assert paid.status_code == 200, paid.text
-    result = paid.json()
-    assert result["status"] == "delivered"
-    assert result["billing_country"] == "EG"
-    assert result["currency"] == "EGP"
-    assert result["billing"]["country"] == payment_country
-    request = pipeline.deps.payment.calls[0]
-    assert request.country == "EG"
-    assert request.billing["country"] == payment_country
-    assert request.billing["state"] == state
-    assert request.payment_method_token == "pm_fake"
+
+
 
 
 def test_unknown_region_is_400() -> None:
@@ -332,7 +258,7 @@ def test_checkout_effective_proxy_is_kept_only_in_memory(monkeypatch):
     monkeypatch.setattr("gss_api.routers.orders.build_pipeline", lambda: pipeline)
     store.clear()
     client = TestClient(create_app())
-    r = client.post("/api/orders", json={"plan": "team", "billing_country": "EG", "seat_quantity": 2, "session": "fixture-session"})
+    r = client.post("/api/orders", json={"plan": "plus", "billing_country": "EG", "session": "fixture-session"})
     assert r.status_code == 201, r.text
     assert vault.get(r.json()["id"]).proxy == used
     assert "effective_proxy" not in r.json()
@@ -361,3 +287,30 @@ def test_plus_input_payment_keeps_checkout_currency_and_independent_billing(monk
     request = pipeline.deps.payment.calls[0]
     assert request.country == checkout_country
     assert request.billing["country"] == billing_country
+
+
+def test_refreshed_checkout_credentials_are_kept_only_in_memory(monkeypatch):
+    import json
+    from dataclasses import replace
+    from gss_api.runtime import build_pipeline
+
+    pipeline = build_pipeline()
+    original = pipeline.deps.checkout.create_checkout
+    renewed = json.dumps({"accessToken": "renewed-fixture-access", "sessionToken": "renewed-fixture-cookie",
+                          "deviceId": "recorded-device", "fingerprint": {"ua": "Fixture UA"}})
+
+    async def checkout(request):
+        result = await original(request)
+        return replace(result, refreshed_session=renewed)
+
+    monkeypatch.setattr(pipeline.deps.checkout, "create_checkout", checkout)
+    monkeypatch.setattr("gss_api.routers.orders.build_pipeline", lambda: pipeline)
+    store.clear()
+    client = TestClient(create_app())
+    response = client.post("/api/orders", json={"plan": "plus", "billing_country": "US",
+                                               "session": "original-fixture-access"})
+    assert response.status_code == 201, response.text
+    assert vault.get(response.json()["id"]).session == renewed
+    assert "refreshed_session" not in response.json()
+    assert "renewed-fixture-access" not in response.text
+    assert "renewed-fixture-cookie" not in response.text

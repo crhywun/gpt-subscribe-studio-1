@@ -9,10 +9,11 @@ import {
   type BindAndPayProtocolResult,
   type BillingInput,
   type ProtocolPayResult,
-  type TeamCardPayload,
+  type CardPayload,
 } from "../api/client";
 import { PROTOCOL_STAGE_LABELS, protocolBillingError, protocolCardError, protocolIsPaid, protocolPostReady, protocolStateLabel } from "../card-payment/protocolBind";
 import { randomBillingExample } from "../card-payment/billingExamples";
+import { checkoutTelemetryForOrder, type CheckoutTelemetryClient } from "../card-payment/checkoutTelemetry";
 
 interface Props {
   orderId: string;
@@ -31,7 +32,7 @@ export function PlusProtocolPayPanel({
   orderId, country, sessionEmail, amount, currency, quotationError, disabled = false,
   submissionDisabled = false, onBusyChange, onDone,
 }: Props) {
-  const [card, setCard] = useState<TeamCardPayload>({ number: "", cvc: "", exp_month: "", exp_year: "" });
+  const [card, setCard] = useState<CardPayload>({ number: "", cvc: "", exp_month: "", exp_year: "" });
   const [billing, setBilling] = useState<BillingInput>({
     name: "", email: sessionEmail || "", line1: "", city: "", state: "", postal_code: "", country: country || "US",
   });
@@ -42,6 +43,7 @@ export function PlusProtocolPayPanel({
   const [submitted, setSubmitted] = useState(false);
   const [quoteConfirmed, setQuoteConfirmed] = useState(false);
   const busyRef = useRef(false);
+  const telemetryRef = useRef<CheckoutTelemetryClient | null>(null);
   const epoch = useRef(0);
   const submittedDetails = useRef<Pick<BindAndPayProtocolInput, "card" | "billing"> | null>(null);
   const onBusyRef = useRef(onBusyChange);
@@ -54,14 +56,41 @@ export function PlusProtocolPayPanel({
     return () => { epoch.current += 1; onBusyRef.current?.(false); };
   }, [orderId]);
 
+  useEffect(() => {
+    let stop = () => {};
+    try {
+      const telemetry = checkoutTelemetryForOrder(orderId);
+      telemetryRef.current = telemetry;
+      telemetry.fact("page_shown");
+      stop = telemetry.observeBrowserReports();
+    } catch { /* Optional browser observations do not gate payment. */ }
+    return () => {
+      stop();
+      void telemetryRef.current?.flush();
+      telemetryRef.current = null;
+    };
+  }, [orderId]);
+
+  const cardValid = !protocolCardError(card);
+  const billingValid = !protocolBillingError(billing);
+  useEffect(() => {
+    telemetryRef.current?.completed(cardValid, billingValid, billing.country.trim().toUpperCase());
+  }, [orderId, cardValid, billingValid, billing.country]);
+  useEffect(() => {
+    if (!onDone && result && protocolIsPaid(result)) telemetryRef.current?.fact("result_shown");
+  }, [result, onDone]);
+
   const price = formatAmount(amount, currency);
   const hasQuote = amount != null && amount !== "" && Number.isFinite(Number(amount)) && Number(amount) >= 0 && Boolean(currency);
   const quoteChanged = result?.state === "pending" && result.stage === "checkout";
+  // 100% 折扣活动应付 0 元，但卡片仍要提交做 0 元验证，银行会显示一条 0 元授权。
+  const zeroAmount = hasQuote && Number(amount) === 0;
   const canSubmit = !disabled && !submissionDisabled && work === null && hasQuote && !needsQuery
     && protocolPostReady(result) && (!quoteChanged || quoteConfirmed);
   const fieldsDisabled = disabled || work !== null || submitted;
 
   function applyResult(out: BindAndPayProtocolResult) {
+    telemetryRef.current?.associateAttempt(out.telemetry?.attempt_id);
     setResult(out);
     setNeedsQuery(false);
     setQuoteConfirmed(false);
@@ -110,21 +139,27 @@ export function PlusProtocolPayPanel({
       setNeedsQuery(true);
       setSubmitted(true);
       submittedDetails.current = details;
-      const out = await bindAndPayProtocol(orderId, {
-        ...details, expected_amount: String(amount), expected_currency: String(currency),
+      const telemetry = telemetryRef.current;
+      const tracking = (result?.resume_allowed === true ? telemetry?.continueAttempt() : telemetry?.beginAttempt()) || {};
+      telemetry?.fact("submit");
+      const action = () => bindAndPayProtocol(orderId, {
+        ...details, expected_amount: String(amount), expected_currency: String(currency), ...tracking,
       });
+      const out = await (telemetry ? telemetry.measured("submit_request", action) : action());
       if (isCurrent()) applyResult(out);
     });
   }
 
   function queryProtocol() {
     void run("query", async (isCurrent) => {
-      const out = await getBindAndPayProtocol(orderId);
+      const telemetry = telemetryRef.current;
+      const action = () => getBindAndPayProtocol(orderId);
+      const out = await (telemetry ? telemetry.measured("status_request", action) : action());
       if (isCurrent()) applyResult(out);
     });
   }
 
-  const changeCard = (field: keyof TeamCardPayload) => (event: React.ChangeEvent<HTMLInputElement>) => {
+  const changeCard = (field: keyof CardPayload) => (event: React.ChangeEvent<HTMLInputElement>) => {
     const value = event.currentTarget.value;
     setCard((previous) => ({ ...previous, [field]: value }));
   };
@@ -194,6 +229,11 @@ export function PlusProtocolPayPanel({
         </Alert>
       )}
       {(needsQuery || result?.state === "unknown") && <Alert color="yellow">请求结果待核实，请使用「查询协议状态」。</Alert>}
+      {zeroAmount && (
+        <Alert color="orange" title="应付 0 元仍需提交卡片">
+          优惠已把应付额抵扣到 0 元，但 Stripe 仍会用这张卡做一次 0 元验证，银行流水可能出现一条 0 元授权记录。
+        </Alert>
+      )}
       {result && (
         <Alert color={protocolIsPaid(result) ? "green" : result.state === "integration_error" || result.state === "request_rejected" ? "red" : result.state === "challenge_required" ? "yellow" : "blue"} role="status">
           <Stack gap="xs">

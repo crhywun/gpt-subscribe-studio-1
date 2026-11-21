@@ -1,5 +1,15 @@
 export type Plan = "plus" | "go" | "pro_lite" | "pro" | "pro_max" | "team";
 
+export interface TeamQuote {
+  subtotal: string;
+  discount: string;
+  tax_exclusive: string;
+  applied_balance: string;
+  percent_off?: string | null;
+  duration_months?: number | null;
+  max_discounted_seats?: number | null;
+}
+
 export interface Order {
   id: string;
   status: string;
@@ -23,6 +33,7 @@ export interface Order {
   next_action?: { type?: string; url?: string | null; client_secret?: string | null; challenge_type?: string; checkout_url?: string } | null;
   subscription?: { active: boolean; expires_at?: string | null; channel?: string | null } | null;
   checkout_kind?: string | null;
+  team_quote?: TeamQuote | null;
   seat_quantity?: number | null;
   workspace_name?: string | null;
   promo_code?: string | null;
@@ -78,38 +89,104 @@ async function readError(res: Response): Promise<string> {
   return detail?.detail?.message ?? detail?.detail ?? `请求失败（${res.status}）`;
 }
 
-export async function createOrder(input: {
-  plan: Plan;
+export interface TeamOrderInput {
+  plan: "team";
+  workspace_name: string;
+  seat_quantity: number;
+  price_interval: "month" | "year";
+  billing_country: string;
+}
+
+interface SessionOrderInput {
+  plan: Exclude<Plan, "team">;
   billing_country: string;
   session: string;
+  session_login_id?: string;
   promo_code?: string;
   promo_campaign_id?: string;
   workspace_name?: string;
   seat_quantity?: number;
   price_interval?: "month" | "year";
-}): Promise<Order> {
+}
+
+export function createOrder(input: SessionOrderInput): Promise<Order>;
+export function createOrder(input: TeamOrderInput, idempotencyKey: string): Promise<Order>;
+export async function createOrder(input: SessionOrderInput | TeamOrderInput, idempotencyKey?: string): Promise<Order> {
+  if (input.plan === "team" && !idempotencyKey) throw new Error("Team 订单缺少请求标识。");
+  const body = input.plan === "team" ? {
+    plan: input.plan,
+    workspace_name: input.workspace_name,
+    seat_quantity: input.seat_quantity,
+    price_interval: input.price_interval,
+    billing_country: input.billing_country,
+  } : {
+    plan: input.plan,
+    billing_country: input.billing_country,
+    session: input.session,
+    session_login_id: input.session_login_id || undefined,
+    promo_code: input.promo_code || "",
+    promo_campaign_id: input.promo_campaign_id || "",
+    workspace_name: input.workspace_name || "",
+    seat_quantity: input.seat_quantity,
+    price_interval: input.price_interval || "month",
+    mode: {
+      account_source: "customer_session",
+      card_source: "customer",
+      billing_mode: input.promo_campaign_id ? "promo" : "standard",
+      risk_acknowledged: Boolean(input.promo_campaign_id),
+    },
+  };
   const res = await fetch("/api/orders", {
     method: "POST",
-    headers: { ...jsonHeaders, "Idempotency-Key": crypto.randomUUID() },
-    body: JSON.stringify({
-      plan: input.plan,
-      billing_country: input.billing_country,
-      session: input.session,
-      promo_code: input.promo_code || "",
-      promo_campaign_id: input.promo_campaign_id || "",
-      workspace_name: input.workspace_name || "",
-      seat_quantity: input.seat_quantity,
-      price_interval: input.price_interval || "month",
-      mode: {
-        account_source: "customer_session",
-        card_source: "customer",
-        billing_mode: input.promo_campaign_id ? "promo" : "standard",
-        risk_acknowledged: Boolean(input.promo_campaign_id),
-      },
-    }),
+    headers: { ...jsonHeaders, "Idempotency-Key": idempotencyKey ?? crypto.randomUUID() },
+    body: JSON.stringify(body),
   });
   if (!res.ok) throw new Error(await readError(res));
   return (await res.json()) as Order;
+}
+
+export async function getTeamBilling(signal?: AbortSignal): Promise<{ available: boolean }> {
+  const res = await fetch("/api/team-billing", { cache: "no-store", signal });
+  if (!res.ok) throw new Error(await readError(res));
+  const data = await res.json();
+  if (typeof data?.available !== "boolean") throw new Error("Team 账单服务状态响应无效。");
+  return { available: data.available };
+}
+
+export interface SessionLoginEntry {
+  id: string;
+  job_id?: string;
+  email: string;
+  state: "queued" | "running" | "succeeded" | "failed";
+  message: string;
+  session_ready: boolean;
+  fingerprint?: { ua?: string; locale?: string; timezone?: string; screen_w?: number; screen_h?: number } | null;
+}
+
+export interface SessionLoginJob {
+  id: string;
+  country: string;
+  state: "running" | "completed";
+  entries: SessionLoginEntry[];
+}
+
+export async function startSessionLogin(lines: string, country: string): Promise<SessionLoginJob> {
+  const res = await fetch("/api/session-logins", { method: "POST", headers: jsonHeaders,
+    body: JSON.stringify({ lines, country }) });
+  if (!res.ok) throw new Error(await readError(res));
+  return res.json();
+}
+
+export async function getSessionLogin(jobId: string): Promise<SessionLoginJob> {
+  const res = await fetch(`/api/session-logins/${encodeURIComponent(jobId)}`, { cache: "no-store" });
+  if (!res.ok) throw new Error(await readError(res));
+  return res.json();
+}
+
+export async function useLoginSession(jobId: string, entryId: string): Promise<{ session: string; session_login_id: string; country: string }> {
+  const res = await fetch(`/api/session-logins/${encodeURIComponent(jobId)}/sessions/${encodeURIComponent(entryId)}`, { cache: "no-store" });
+  if (!res.ok) throw new Error(await readError(res));
+  return res.json();
 }
 
 export interface PromoCampaign {
@@ -123,6 +200,14 @@ export interface PromoCampaign {
   promotion_type?: string | null;
 }
 
+export interface AppliedPromo {
+  promo_campaign_id: string;
+  discount_type?: string | null;
+  discount_percentage?: number | null;
+  duration_num_periods?: number | null;
+  discount_expires_at?: string | null;
+}
+
 export interface PromoEligibility {
   account_id?: string | null;
   current_plan_type?: string | null;
@@ -130,6 +215,9 @@ export interface PromoEligibility {
   is_free: boolean;
   plus_eligible: boolean;
   campaigns: PromoCampaign[];
+  default_offer_id?: string | null;
+  offer_ids?: string[];
+  applied_promo?: AppliedPromo | null;
 }
 
 export async function checkPromoEligibility(session: string): Promise<PromoEligibility> {
@@ -152,21 +240,11 @@ export interface BillingInput {
   country: string;
 }
 
-export interface TeamHostedContext {
-  context_id: string;
-  session_id: string;
-  publishable_key: string;
-  eid: string;
-  amount_minor: number;
-  currency: string;
-  checkout_config_id: string;
-  elements_session_id: string;
-  client_session_id: string;
-  guid: string;
-  muid: string;
-  sid: string;
-  customer_email?: string;
-  passive_captcha?: { site_key?: string; rqdata?: string | null; token_timeout_seconds?: number };
+export interface CardPayload {
+  number: string;
+  cvc: string;
+  exp_month: string;
+  exp_year: string;
 }
 
 async function fetchWithDeadline(url: string, init: RequestInit, ms: number, timeoutMessage: string): Promise<Response> {
@@ -184,66 +262,41 @@ async function fetchWithDeadline(url: string, init: RequestInit, ms: number, tim
   }
 }
 
-export async function quoteTeam(orderId: string, billing?: BillingInput): Promise<Order> {
-  const res = await fetchWithDeadline(`/api/orders/${orderId}/team/quote`, {
-    method: "POST", headers: jsonHeaders,
-    body: JSON.stringify({ billing, browser_locale: navigator.language || "en-US",
-      browser_timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC" }),
-  }, 25000, "读取 Stripe 报价超时；本步骤未提交付款确认，可稍后点击刷新应付金额");
-  if (!res.ok) throw new Error(await readError(res));
-  return await res.json();
-}
-
-export async function prepareTeam(
-  orderId: string, billing: BillingInput,
-  options: { passiveCaptchaToken?: string; timeoutMs?: number } = {},
-): Promise<{ order: Order; context: TeamHostedContext }> {
-  const res = await fetchWithDeadline(`/api/orders/${orderId}/team/prepare`, {
-    method: "POST", headers: jsonHeaders,
-    body: JSON.stringify({ billing, browser_locale: navigator.language || "en-US",
-      browser_timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC" }),
-  }, options.timeoutMs ?? 40000, "Stripe 支付准备超时；本步骤未提交付款确认，可稍后重试");
-  if (!res.ok) throw new Error(await readError(res));
-  return await res.json();
-}
-
-export async function pollTeam(orderId: string): Promise<Order> {
-  const res = await fetch(`/api/orders/${orderId}/team/poll`, { method: "POST" });
-  if (!res.ok) throw new Error(await readError(res));
-  return await res.json();
-}
-
-export interface TeamCardPayload {
-  number: string;
-  cvc: string;
-  exp_month: string;
-  exp_year: string;
-}
-
-export interface TeamConfirmOptions {
-  team_context_id: string;
-  passive_captcha_token?: string;
-  rv_timestamp?: string;
-  card?: TeamCardPayload;
-}
-
 export async function payOrder(
   orderId: string,
   paymentMethodToken: string,
   billing?: BillingInput,
-  team?: TeamConfirmOptions,
 ): Promise<Order> {
   const res = await fetch(`/api/orders/${orderId}/pay`, {
     method: "POST",
     headers: jsonHeaders,
-    body: JSON.stringify({ payment_method_token: paymentMethodToken, billing, ...team }),
+    body: JSON.stringify({ payment_method_token: paymentMethodToken, billing }),
   });
   if (!res.ok) throw new Error(await readError(res));
   return (await res.json()) as Order;
 }
 
-export async function verifyOrder(orderId: string, paid = false): Promise<Order> {
-  const res = await fetch(`/api/orders/${orderId}/verify${paid ? "?paid=true" : ""}`, { method: "POST" });
+interface TeamLookup { idempotencyKey?: string; signal?: AbortSignal }
+
+function teamLookupInit(lookup: TeamLookup): RequestInit {
+  return { cache: "no-store", signal: lookup.signal,
+    headers: lookup.idempotencyKey ? { "Idempotency-Key": lookup.idempotencyKey } : undefined };
+}
+
+export async function getTeamOrderByKey(idempotencyKey: string, signal?: AbortSignal): Promise<Order | undefined> {
+  if (!idempotencyKey.trim()) throw new Error("Team 订单缺少请求标识。");
+  const res = await fetch("/api/team-billing/order", { ...teamLookupInit({ idempotencyKey, signal }), method: "GET" });
+  if (res.status === 404) return undefined;
+  if (!res.ok) throw new Error(await readError(res));
+  const order = await res.json();
+  if (typeof order?.id !== "string" || !order.id || order.plan !== "team") throw new Error("服务商返回的 Team 订单无效。");
+  return order as Order;
+}
+
+export async function verifyOrder(orderId: string, paidOrLookup: boolean | TeamLookup = false): Promise<Order> {
+  const query = paidOrLookup === true ? "?paid=true" : "";
+  const init = typeof paidOrLookup === "object" ? teamLookupInit(paidOrLookup) : undefined;
+  const res = await fetch(`/api/orders/${encodeURIComponent(orderId)}/verify${query}`, { ...init, method: "POST" });
   if (!res.ok) throw new Error(await readError(res));
   return (await res.json()) as Order;
 }
@@ -254,6 +307,8 @@ export interface ProtocolPayResult {
   decline_code?: string | null;
   message?: string | null;
   intent_status?: string | null;
+  resume_allowed?: boolean;
+  telemetry?: { attempt_id: string };
   charge_id?: string | null;
   payment_method_id?: string | null;
   stage?: "setup" | "sync" | "checkout" | "payment";
@@ -262,10 +317,12 @@ export interface ProtocolPayResult {
 }
 
 export interface BindAndPayProtocolInput {
-  card: TeamCardPayload;
+  card: CardPayload;
   billing: BillingInput;
   expected_amount: string;
   expected_currency: string;
+  attempt_id?: string;
+  document_id?: string;
 }
 
 export interface BindAndPayProtocolResult extends ProtocolPayResult {
@@ -365,14 +422,14 @@ export async function refreshPlusSavedCardCheckout(orderId: string): Promise<Sav
   return (await res.json()) as SavedCardCheckout;
 }
 
-export async function getOrder(orderId: string): Promise<Order> {
-  const res = await fetch(`/api/orders/${orderId}`);
+export async function getOrder(orderId: string, lookup?: TeamLookup): Promise<Order> {
+  const res = await fetch(`/api/orders/${encodeURIComponent(orderId)}`, lookup ? teamLookupInit(lookup) : undefined);
   if (!res.ok) throw new Error(await readError(res));
   return (await res.json()) as Order;
 }
 
 export function isHostedOrder(order: Pick<Order, "plan" | "checkout_kind">): boolean {
-  return order.checkout_kind === "hosted" || order.plan === "team";
+  return order.checkout_kind === "hosted";
 }
 
 export interface ProxyInfo {

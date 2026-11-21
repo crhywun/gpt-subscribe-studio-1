@@ -16,7 +16,7 @@ from gss_core.vault import vault
 
 from ..store import store
 from .events import notify_order_update
-from .orders import _error, _from_domain, _team_locks, _to_out
+from .orders import _error, _from_domain, _order_locks, _to_out
 
 router = APIRouter(prefix="/api/orders", tags=["saved-cards"])
 logger = logging.getLogger("gss.saved_cards")
@@ -56,7 +56,7 @@ def _inspect(secrets) -> dict[str, Any]:
 
 @router.post("/{order_id}/saved-card/prepare")
 async def prepare_saved_card(order_id: str) -> dict:
-    async with _team_locks.setdefault(order_id, asyncio.Lock()):
+    async with _order_locks.setdefault(order_id, asyncio.Lock()):
         _, secrets, _ = _load(order_id)
         context = secrets.saved_card_context
         # Only a terminal cancellation verified by the server permits a fresh SetupIntent.
@@ -99,7 +99,7 @@ async def prepare_saved_card(order_id: str) -> dict:
 
 @router.get("/{order_id}/saved-card")
 async def saved_card_status(order_id: str) -> dict:
-    async with _team_locks.setdefault(order_id, asyncio.Lock()):
+    async with _order_locks.setdefault(order_id, asyncio.Lock()):
         _, secrets, _ = _load(order_id)
         context = secrets.saved_card_context
         if not context:
@@ -117,7 +117,7 @@ async def saved_card_status(order_id: str) -> dict:
 
 @router.post("/{order_id}/saved-card/refresh-checkout")
 async def refresh_saved_card_checkout(order_id: str) -> dict:
-    async with _team_locks.setdefault(order_id, asyncio.Lock()):
+    async with _order_locks.setdefault(order_id, asyncio.Lock()):
         order, secrets, view = _load(order_id)
         context = secrets.saved_card_context
         if not context or not context.get("setup_intent_id"):

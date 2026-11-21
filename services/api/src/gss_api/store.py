@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from gss_contracts import Job, Order, OrderStatus, SubscriptionInfo
+
+if TYPE_CHECKING:
+    from gss_checkout.team_billing import TeamTerms
 
 
 @dataclass
@@ -26,6 +29,11 @@ class OrderView:
     checkout_kind: Optional[str] = None
     seat_quantity: Optional[int] = None
     workspace_name: Optional[str] = None
+    team_requested_terms: Optional[TeamTerms] = None
+    team_workspace_id: Optional[str] = None
+    team_settled_intent_id: Optional[str] = None
+    team_checkout_kind_confirmed: bool = False
+    team_quote: Optional[Dict[str, Any]] = None
     promo_code: Optional[str] = None
     promo_campaign_id: Optional[str] = None
     price_interval: Optional[str] = None
@@ -46,9 +54,12 @@ class InMemoryStore:
         order_id = self._idempotency.get(key)
         return self.orders.get(order_id) if order_id else None
 
-    def create_order(self, order: Order, idempotency_key: Optional[str] = None) -> Order:
+    def create_order(self, order: Order, idempotency_key: Optional[str] = None, *, view: Optional[OrderView] = None) -> Order:
         self.orders[order.id] = order
-        self.views.setdefault(order.id, OrderView())
+        if view is None:
+            self.views.setdefault(order.id, OrderView())
+        else:
+            self.views[order.id] = view
         if idempotency_key:
             self._idempotency[idempotency_key] = order.id
         return order

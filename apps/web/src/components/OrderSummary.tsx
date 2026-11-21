@@ -1,14 +1,15 @@
 import { Badge, Divider, Group, Paper, Stack, Text, Title } from "@mantine/core";
 
-import { formatAmount, isHostedOrder, type Order, type Plan } from "../api/client";
+import { formatAmount, type Order, type Plan } from "../api/client";
 import { FAILED_STATUSES, SUCCESS_STATUSES } from "../api/history";
-import { planLabel, regionLabel } from "../plans";
+import { planLabel, regionLabel, type TeamDraft } from "../plans";
 
 export const STATUS_LABELS: Record<string, string> = {
   created: "已创建",
   pending_checkout: "正在生成结账",
   awaiting_payment: "等待支付",
   paying: "支付中",
+  processing: "正在处理付款",
   requires_action: "需要支付验证",
   unknown: "状态待确认",
   verifying: "正在确认订阅",
@@ -28,11 +29,15 @@ interface Props {
   plan: Plan;
   country: string;
   order: Order | null;
-  seats?: number;
+  teamDraft?: TeamDraft;
 }
 
-export function OrderSummary({ plan, country, order, seats }: Props) {
+export function OrderSummary({ plan, country, order, teamDraft }: Props) {
   const due = order ? formatAmount(order.amount, order.currency) : null;
+  const selectedCountry = order?.billing_country || country;
+  const team = order ?? teamDraft;
+  const interval = team?.price_interval;
+  const quote = plan === "team" ? order?.team_quote : null;
   return (
     <Paper withBorder p="lg" radius="md">
       <Stack gap="sm">
@@ -45,10 +50,23 @@ export function OrderSummary({ plan, country, order, seats }: Props) {
           )}
         </Group>
         <Divider />
-        <Row label="套餐" value={planLabel(plan)} />
-        <Row label={plan === "team" ? "创建结账地区" : "地区"} value={country ? regionLabel(country) : "未选择"} muted={!country} />
-        {plan === "team" && <Row label="席位" value={`${order?.seat_quantity ?? seats ?? "-"} 人`} />}
+        <Row label="套餐" value={planLabel(order?.plan ?? plan)} />
+        <Row label={plan === "team" ? "账单国家/地区" : "地区"} value={selectedCountry ? regionLabel(selectedCountry) : "未选择"} muted={!selectedCountry} />
+        {plan === "team" && <>
+          <Row label="工作区名称" value={team?.workspace_name?.trim() || "—"} />
+          <Row label="席位数" value={String(team?.seat_quantity || "—")} />
+          <Row label="计费周期" value={interval === "month" ? "月付" : interval === "year" ? "年付" : "—"} />
+        </>}
         <Divider />
+        {quote && <>
+          <Row label="小计" value={formatAmount(quote.subtotal, order?.currency) ?? "—"} />
+          <Row label="优惠金额" value={formatAmount(quote.discount, order?.currency) ?? "—"} />
+          {quote.percent_off != null && <Row label="优惠比例" value={`${quote.percent_off}%`} />}
+          {quote.duration_months != null && <Row label="优惠期限" value={`${quote.duration_months} 个月`} />}
+          {quote.max_discounted_seats != null && <Row label="优惠席位上限" value={`${quote.max_discounted_seats} 个席位`} />}
+          <Row label="额外税费" value={formatAmount(quote.tax_exclusive, order?.currency) ?? "—"} />
+          <Row label="余额抵扣" value={formatAmount(quote.applied_balance, order?.currency) ?? "—"} />
+        </>}
         <Group justify="space-between" align="baseline">
           <Text size="sm" c="dimmed">
             应付金额
@@ -59,19 +77,12 @@ export function OrderSummary({ plan, country, order, seats }: Props) {
             </Text>
           ) : (
             <Text size="sm" c="dimmed" ta="right">
-              {!order
-                ? "创建结账后显示"
-                : isHostedOrder(order)
-                  ? "尚未取得 Stripe 报价"
-                  : "未从结账拿到金额"}
+              {plan === "team" ? "以官方结账页报价为准" : order ? "未从结账拿到金额" : "创建结账后显示"}
             </Text>
           )}
         </Group>
         {order?.quote_error && (
           <Text size="xs" c="orange">{order.quote_error}</Text>
-        )}
-        {plan === "team" && due && (
-          <Text size="xs" c="dimmed">Stripe 当前报价；确认前会按账单地址重算税费。</Text>
         )}
         {order && (
           <Text size="xs" c="dimmed" style={{ wordBreak: "break-all" }}>
@@ -86,10 +97,10 @@ export function OrderSummary({ plan, country, order, seats }: Props) {
 function Row({ label, value, muted }: { label: string; value: string; muted?: boolean }) {
   return (
     <Group justify="space-between" wrap="nowrap">
-      <Text size="sm" c="dimmed">
+      <Text size="sm" c="dimmed" style={{ flexShrink: 0 }}>
         {label}
       </Text>
-      <Text size="sm" fw={500} c={muted ? "dimmed" : undefined}>
+      <Text size="sm" fw={500} ta="right" style={{ overflowWrap: "anywhere" }} c={muted ? "dimmed" : undefined}>
         {value}
       </Text>
     </Group>

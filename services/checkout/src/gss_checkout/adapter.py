@@ -153,9 +153,10 @@ class UpstreamCheckoutAdapter(CheckoutAdapterBase):
             publishable_key=created.publishable_key or None,
             customer_session_client_secret=created.customer_session_client_secret or None,
             billing=dict(address_for(req.billing_country)),
-            checkout_kind=created.checkout_kind or ("hosted" if req.plan is Plan.TEAM else "custom"),
+            checkout_kind=created.checkout_kind or "custom",
             confirm_return_url=created.confirm_return_url or "",
             effective_proxy=used_proxy,
+            refreshed_session=getattr(created, "refreshed_session", None),
         )
 
     def _create(self, req: CheckoutRequest, proxy: Optional[str]):
@@ -187,11 +188,11 @@ class FakeCheckoutAdapter(CheckoutAdapterBase):
         self.calls.append(req)
         currency = currency_for(req.billing_country)
         amount = Decimal("0.00") if req.billing_mode is BillingMode.PROMO else _list_price(req)
-        hosted = req.plan is Plan.TEAM
+        team = req.plan is Plan.TEAM
         return CheckoutResult(
             checkout_url=(
-                f"https://pay.openai.com/c/pay/cs_test_fake_{len(self.calls)}"
-                if hosted
+                f"https://chatgpt.com/checkout/openai_llc/cs_test_fake_{len(self.calls)}"
+                if team
                 else f"https://chatgpt.com/checkout/fake/{len(self.calls)}"
             ),
             plan=req.plan,
@@ -199,11 +200,11 @@ class FakeCheckoutAdapter(CheckoutAdapterBase):
             amount=amount,
             upstream_request_id="fake-checkout-req",
             checkout_session_id=(
-                f"cs_test_fake_{len(self.calls)}" if hosted else f"oaics_fake_{len(self.calls)}"
+                f"cs_test_fake_{len(self.calls)}" if team else f"oaics_fake_{len(self.calls)}"
             ),
-            publishable_key="pk_test_fake" if hosted else None,
+            publishable_key="pk_test_fake" if team else None,
             billing=dict(address_for(req.billing_country)),
-            checkout_kind="hosted" if hosted else "custom",
+            checkout_kind="custom",
         )
 
 

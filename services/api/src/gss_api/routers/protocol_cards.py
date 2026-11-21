@@ -8,9 +8,11 @@ import json
 from decimal import Decimal, InvalidOperation
 from secrets import token_bytes
 from threading import Lock
+from typing import Literal
+from uuid import UUID
 
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, BackgroundTasks, HTTPException
+from pydantic import BaseModel, ConfigDict, Field
 
 from gss_contracts import BillingMode, OrderStatus, Plan
 from gss_contracts.errors import ErrorCode
@@ -19,11 +21,15 @@ from gss_core.config import use_fake_adapters
 from gss_core.checkout_protocol import run_checkout_protocol
 from gss_core.chatgpt import _processor_from_checkout_url
 from gss_core.vault import vault
+from gss_core.checkout_telemetry import ObservedSession, enabled
+from gss_core.plus_har_protocol import har_recovery_stage
+from gss_core.har_telemetry import session_actor
+from ..checkout_telemetry import schedule_delivery, state_for
 
 from ..schemas import BillingIn, CardIn
 from ..store import store
 from .events import notify_order_update
-from .orders import _error, _mark_delivered, _team_locks, _to_out
+from .orders import _error, _mark_delivered, _order_locks, _to_out
 
 router = APIRouter(prefix="/api/orders", tags=["card-protocol"])
 
@@ -33,18 +39,71 @@ class BindProtocolRequest(BaseModel):
     billing: BillingIn
     expected_amount: str = Field(min_length=1, max_length=40)
     expected_currency: str = Field(min_length=3, max_length=3)
+    attempt_id: UUID | None = None
+    document_id: UUID | None = None
+
+
+class BrowserSample(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    operation: Literal["submit_request", "status_request"]
+    duration_ms: float = Field(ge=0, le=600000)
+    time_origin_ms: float | None = Field(default=None, ge=0)
+    resource_timing: dict[str, float] | None = Field(default=None, max_length=16)
+
+
+class BrowserReport(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    effectiveDirective: str = Field(pattern=r"^[a-z-]{1,80}$")
+    documentURL: str = Field(default="", max_length=2048)
+    blockedURL: str = Field(default="", max_length=2048)
+    disposition: Literal["report", "enforce"] = "report"
+
+
+class CheckoutEvent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: Literal["page_shown", "billing_completed", "payment_method_completed", "submit", "result_shown", "browser_sample", "browser_report"]
+    event_id: UUID
+    document_id: UUID
+    attempt_id: UUID | None = None
+    revision: int = Field(default=0, ge=0, le=1000000)
+    observed_at_ms: int | None = Field(default=None, ge=0, le=100000000000000)
+    billing_country: str | None = Field(default=None, pattern=r"^[A-Z]{2}$")
+    sample: BrowserSample | None = None
+    report: BrowserReport | None = None
+
+
+class CheckoutEvents(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    events: list[CheckoutEvent] = Field(min_length=1, max_length=32)
+
+
+def _is_session_error(message: str) -> bool:
+    """会话类报错：这类信息不该覆盖真实的支付结论。"""
+    text = str(message or "")
+    return any(marker in text for marker in ("Session 无效", "会话已失效", "session 已过期", "已过期"))
 
 
 def _run(secrets, context, spec, *, card=None, billing=None, read_only=False):
     guard = context["operation_lock"]
     if not guard.acquire(blocking=False):
-        return {"state": "pending", "stage": "payment" if context.get("app_confirmation_started") else "checkout",
+        return {"state": "pending", "stage": har_recovery_stage(context),
                 "message": "原协议请求仍在处理，请查询协议状态", "intent_status": "processing"}
     try:
         client = ChatGPTClient.from_raw_session(secrets.session, proxy=secrets.proxy or None)
         client.timeout = 45.0
         try:
-            return run_checkout_protocol(client, context, spec, card=card, billing=billing, read_only=read_only)
+            telemetry = context.get("runtime_telemetry")
+            if telemetry is not None and enabled():
+                telemetry.configure(identity={**session_actor(client.access_token),
+                    "account_id": client.account_id, "device_id": getattr(client, "device_id", "")})
+                for attr in ("_http", "_stripe_http"):
+                    session = getattr(client, attr, None)
+                    if session is not None and not isinstance(session, ObservedSession):
+                        setattr(client, attr, ObservedSession(session, telemetry))
+            result = run_checkout_protocol(client, context, spec, card=card, billing=billing, read_only=read_only)
+            if telemetry is not None and enabled():
+                telemetry.result(result["state"], result["stage"])
+            return result
         finally:
             client.close()
     finally:
@@ -107,6 +166,9 @@ async def _apply(order, secrets, view, context: dict, result: dict) -> dict:
     if context.get("account_id"):
         secrets.account_id = context["account_id"]
     result = dict(result)
+    telemetry = context.get("runtime_telemetry")
+    if telemetry is not None and enabled():
+        result["telemetry"] = telemetry.summary()
     result["payment_method_id"] = context.get("payment_method_id")
     view.protocol_saved_result = result
     if result["stage"] == "checkout" and result["state"] == "pending":
@@ -117,7 +179,7 @@ async def _apply(order, secrets, view, context: dict, result: dict) -> dict:
             store.update_status(order.id, OrderStatus.PAYING)
             store.update_status(order.id, OrderStatus.VERIFYING)
             await _mark_delivered(order.id)
-        elif state == "card_declined":
+        elif state in {"card_declined", "request_rejected", "integration_error"}:
             store.update_status(order.id, OrderStatus.FAILED)
         elif state == "challenge_required":
             store.update_status(order.id, OrderStatus.REQUIRES_ACTION)
@@ -126,15 +188,23 @@ async def _apply(order, secrets, view, context: dict, result: dict) -> dict:
         elif context.get("app_confirmation_started"):
             store.update_status(order.id, OrderStatus.PAYING)
     if result["state"] != "paid":
-        view.last_error = result.get("message")
+        message = result.get("message")
+        # 状态查询若因会话/网络问题失败，不能把上游真实的拒绝原因（blocked、卡被拒）冲掉。
+        keep_previous = (
+            _is_session_error(message)
+            and bool(view.last_error)
+            and not _is_session_error(view.last_error)
+        )
+        if not keep_previous:
+            view.last_error = message
         view.next_action = result.get("next_action")
         await notify_order_update(order.id, order.status, {"protocol_stage": result["stage"], "protocol_state": result["state"]})
     return {**result, "order": _to_out(order)}
 
 
 @router.post("/{order_id}/bind-and-pay-protocol")
-async def bind_and_pay_protocol(order_id: str, payload: BindProtocolRequest) -> dict:
-    async with _team_locks.setdefault(order_id, asyncio.Lock()):
+async def bind_and_pay_protocol(order_id: str, payload: BindProtocolRequest, background_tasks: BackgroundTasks) -> dict:
+    async with _order_locks.setdefault(order_id, asyncio.Lock()):
         cached = _cached(order_id)
         if cached:
             return cached
@@ -163,13 +233,22 @@ async def bind_and_pay_protocol(order_id: str, payload: BindProtocolRequest) -> 
         context["protocol_billing"] = billing
         secrets.billing = billing
         view.billing = dict(billing)
+        telemetry = state_for(order_id, view.checkout_session_id or secrets.checkout_session_id)
+        context["runtime_telemetry"] = telemetry
+        if enabled():
+            continuing = bool(context.get("app_confirmation_started") or context.get("token_started") or context.get("confirmation_token")
+                or (payload.attempt_id and str(payload.attempt_id) == telemetry.attempt_id))
+            telemetry.begin_attempt(str(payload.attempt_id or ""), str(payload.document_id or ""), continuation=continuing)
         result = await asyncio.to_thread(_run, secrets, context, _spec(order, view, secrets, payload), card=card, billing=billing)
-        return await _apply(order, secrets, view, context, result)
+        result["telemetry"] = telemetry.summary()
+        response = await _apply(order, secrets, view, context, result)
+        schedule_delivery(background_tasks, telemetry, secrets)
+        return response
 
 
 @router.get("/{order_id}/bind-and-pay-protocol")
 async def get_bind_protocol_status(order_id: str) -> dict:
-    async with _team_locks.setdefault(order_id, asyncio.Lock()):
+    async with _order_locks.setdefault(order_id, asyncio.Lock()):
         cached = _cached(order_id)
         if cached:
             return cached
@@ -180,3 +259,32 @@ async def get_bind_protocol_status(order_id: str) -> dict:
             raise HTTPException(409, "离线模式不会查询真实支付上下文")
         result = await asyncio.to_thread(_run, secrets, context, _spec(order, view, secrets), read_only=True)
         return await _apply(order, secrets, view, context, result)
+
+
+@router.post("/{order_id}/checkout-telemetry", status_code=202)
+async def collect_checkout_telemetry(order_id: str, payload: CheckoutEvents, background_tasks: BackgroundTasks) -> dict:
+    order = store.get_order(order_id)
+    if order is None or order.plan is not Plan.PLUS:
+        raise HTTPException(404, "Plus 订单不存在")
+    view = store.view(order_id)
+    secrets = vault.get(order_id)
+    final = order.status in {OrderStatus.ACTIVE, OrderStatus.DELIVERED, OrderStatus.FAILED}
+    if secrets is None and not final:
+        raise HTTPException(401, "订单凭证已过期")
+    telemetry = state_for(order_id, view.checkout_session_id or (secrets.checkout_session_id if secrets else ""))
+    telemetry.configure(processor=_processor_from_checkout_url(view.checkout_url or ""))
+    accepted = 0
+    if enabled():
+        paid = final and (view.protocol_saved_result or {}).get("state") == "paid"
+        for event in payload.events:
+            ids = {"event_id": str(event.event_id), "document_id": str(event.document_id)}
+            if event.name == "browser_sample" and event.sample is not None:
+                accepted += telemetry.browser_sample(event.sample.model_dump(exclude_none=True), **ids)
+            elif event.name == "browser_report" and event.report is not None:
+                accepted += telemetry.browser_report(event.report.model_dump(), event_id=ids["event_id"])
+            else:
+                accepted += telemetry.ui_event(event.name, **ids, attempt_id=str(event.attempt_id or ""),
+                    revision=event.revision, paid=paid, billing_country=event.billing_country or "",
+                    observed_at_ms=event.observed_at_ms)
+        schedule_delivery(background_tasks, telemetry, secrets)
+    return {"accepted": accepted, "telemetry": telemetry.summary()}

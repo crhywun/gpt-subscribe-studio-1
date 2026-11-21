@@ -1,9 +1,6 @@
 # 直卡协议 / gpt-subscribe-studio
 
-> Stripe Hosted Checkout 的**纯协议**对接实现：不发浏览器、不调打码服务，
-> 用 HTTP 直接跑完从结账会话到支付确认的整条链路，并把每一步的开关交给使用者。
-
-跑一单默认耗时 **7 秒**。
+> Team 从普通下单页进入账单方的官方结账页，支持单席、月付和年付。应用按账单记录更新报价，按付款回执和目标工作区状态确认交付。[Team 接口与抓包核对](docs/team-billing.md) · [Plus 核对报告](docs/har-checkout-20261114-half.md)。下文保留历史流程与测量记录。
 
 ---
 
@@ -29,18 +26,15 @@
 
 ## 现在是什么
 
-一套自托管的 Stripe 结账协议客户端。前端只做表单与结果展示，所有与 Stripe 的交互都在服务端完成。
+一套自托管的订阅开通工具。前端展示订单与付款状态，后端对接各套餐的结账服务。
 
-覆盖六个订阅档位，但**纯协议链路只适用于 Team**（hosted checkout）。
-Plus / Go / Pro 家族走的是 custom checkout，链路不同，见「支持的档位」。
+Team 由配置的账单连接器处理，Plus / Go / Pro 家族保留原有结账入口。
 
 ### 链路（Team）
 
 ```
-粘贴 ChatGPT accessToken
-  → 建结账会话（发 openai /pay，取 cs_live_）
-  → Stripe 协议链路（见下一节）
-  → 结果：成功 / 拒卡 + 原因 / 命中风控挑战
+输入工作区、地区、席位与周期 → 创建 Team 订单 → 在官方结账页完成后台验证与付款
+→ 核对该笔订单的结算回执 → 确认目标工作区已开通
 ```
 
 ### 不做什么
@@ -63,7 +57,7 @@ Plus / Go / Pro 家族走的是 custom checkout，链路不同，见「支持的
 | Pro Lite | `pro_lite` | $100 / 月 | custom | `oaics_` / `cs_live_` | **`/pay-protocol` 纯协议** |
 | Pro | `pro` | $200 / 月 | custom | `oaics_` / `cs_live_` | **`/pay-protocol` 纯协议** |
 | Pro Max | `pro_max` | $500 / 月 | custom | `oaics_` / `cs_live_` | **`/pay-protocol` 纯协议** |
-| Team | `team` | $25 / 席 / 月 | hosted | `cs_live_` | **`/pay-protocol` 纯协议** |
+| Team | `team` | 以账单回执为准 | custom / hosted | 由账单连接器分配 | 官方结账页付款，`/verify` 查单 |
 
 ### Plus 家族（custom checkout）
 
@@ -73,22 +67,24 @@ Plus / Go / Pro 家族走的是 custom checkout，链路不同，见「支持的
   拿到 PaymentIntent 后再向 Stripe 确认这个 intent
 - 确认需要一个 confirmation token（`ctoken_`），由 Stripe Elements 在浏览器端产出
 
-### Team（hosted checkout）
+### Team 旧版流程记录（Stripe Custom Checkout）
 
-- 结账地址是 `https://pay.openai.com/c/pay/cs_live_…`，会话 id 前缀 `cs_live_`
-- 有 `publishable_key`
-- 支付直接打 Stripe 的 `payment_pages/{cs}/confirm`，不需要经过 ChatGPT 内部接口
-- 这是本仓库纯协议链路的适用范围
+- 结账地址是 `https://chatgpt.com/checkout/openai_llc/cs_live_…`，会话 id 前缀 `cs_live_`
+- 有 `publishable_key`，创建请求使用 `checkout_ui_mode: "custom"`、`entry_point: "team_workspace_purchase_modal"`
+- 创建后读取 OpenAI checkout context，并通过 `payments/checkout/update` 固化席位与周期
+- 支付走 Stripe Custom Checkout：`init → tax_region → elements → confirm → taxes → approve → verify_challenge → poll`
+- 成功后访问 `/payments/success-team`，等待 `business_workspace_provisioning`，切换 Team workspace token，再读取 `/backend-api/subscriptions`
+- 历史 `pay.openai.com/c/pay/…` hosted 长链只作为兼容路径保留
 
 ### 两者在参数上的差异
 
 | 项目 | Plus 家族 | Team |
 |---|---|---|
 | 账单国家 | 必须与建单地区一致，不一致直接报 `billing_country_mismatch` | 可独立选择，仅需在支持列表内 |
-| 席位数量 | 不涉及 | 2 席起，可配 |
+| 席位数量 | 不涉及 | 默认 5，可填 1–999，结账时以本单报价的席位范围为准 |
 | 月付 / 年付 | 固定 | 可选 |
-| 工作空间名 | 不涉及 | 可填 |
-| 优惠码 | 取决于 `GSS_ENABLE_PROMO` | 同 |
+| 工作空间名 | 不涉及 | 必填，最多 100 个字符 |
+| 优惠码 | 取决于 `GSS_ENABLE_PROMO` | 由官方结账页确认，订单摘要显示本单适用的优惠 |
 
 ### 支持的国家 / 地区（25 个）
 
@@ -100,12 +96,7 @@ US PH CL EG JP GB TR BR MX IN ID VN TH MY SG KR AU CA DE NL PL AR SA AE ZA
 
 ### 实现状态
 
-两族都走 `/pay-protocol`，服务端按订单的 `checkout_kind` 自动分流：
-
-```
-checkout_kind = hosted  → StripeProtocol   （Team，payment_pages/{cs}/confirm）
-checkout_kind = custom  → PlusProtocol     （Plus 家族，ChatGPT confirm + PaymentIntent）
-```
+Team 通过 `/api/orders` 建单，付款在账单方的页面完成。`/api/orders/{id}/verify` 读取服务端账单并核对工作区是否开通。Plus 家族继续使用现有协议支付入口。
 
 Plus 家族的会话 id 有两种形态，两种都支持：
 
@@ -114,8 +105,7 @@ Plus 家族的会话 id 有两种形态，两种都支持：
 
 ### Plus 的协议链路
 
-默认按 2026-10-29 HAR 逐请求复刻（`GSS_PLUS_ENGINE=har`，详见
-[docs/plus-har-protocol.md](docs/plus-har-protocol.md)）：
+当前本地实现以 2026-11-14 Plus 半价 HAR 更新支付与 Stripe 事件契约（`GSS_PLUS_ENGINE=har`），详见[最新核对](</Users/rhywun/Desktop/直卡协议/docs/har-checkout-20261114-half.md>)。以下保留 10 月 29 日的历史流程图；当前默认关闭其中的旧 m 信标，CES 覆盖范围见新报告：
 
 ```
 ① CES 遥测 + mint_sentinel        挂 openai-sentinel-token / -so-token，/sentinel/ping
@@ -174,7 +164,7 @@ API 层通过二选一的字段区分：
 
 ## 协议链路
 
-以下链路适用于 **Team（hosted checkout）**。
+以下记录来自历史 Team 托管结账。当前接入使用[商户账单和工作区核对接口](docs/team-billing.md)。
 
 ### 默认模式（与批量脚本一致）
 
@@ -346,9 +336,11 @@ pnpm --dir apps/web dev
 | `GSS_WEB_DIR` / `GSS_LOGIN_FILE` | 前端产物与登录页路径 |
 | `GSS_USE_FAKE` | 离线 Fake 模式（不发真实请求） |
 | `GSS_ENABLE_PROMO` | 是否开放 promo 计费模式，默认关闭 |
+| `GSS_TEAM_BILLING_URL` | 实现 [Team 订单接口](docs/team-billing.md) 的商户连接器地址 |
+| `GSS_TEAM_BILLING_TOKEN` | 该连接器签发的服务端 Bearer 令牌 |
 | `GSS_CAPTCHA_API_KEY` | 打码服务密钥；纯协议路径不使用，留空即可 |
-| `GSS_PLUS_ENGINE` | `har`（默认，2026-10-29 HAR 逐请求复刻）/ `legacy`（旧 pm_ 链路） |
-| `GSS_HAR_TELEMETRY` | `full`（默认，m.stripe.com/6 + r.stripe.com/b + js.stripe.com/m.stripe.network 资源 + CES）/ `off` |
+| `GSS_PLUS_ENGINE` | `har`（默认，本地 2026-11-14 Plus HAR 契约）/ `legacy`（旧链路） |
+| `GSS_HAR_TELEMETRY` | `full`（默认，r.stripe.com/b + SDK 资源 + 部分 CES；旧 m 信标默认关闭）/ `off` |
 | `GSS_HAR_TELEMETRY_BUDGET` | 遥测时间预算（秒），默认 `120`；超时后丢弃剩余事件，不阻塞支付 |
 | `GSS_HAR_CAPTURE` | 抓包落盘路径（JSONL），留空不抓 |
 | `GSS_DEVICE_OS` | 设备系统，留空跟随本机（`sys.platform`）；可强制 `linux` / `macos` / `windows` |
@@ -389,9 +381,8 @@ pnpm --dir apps/web dev
 | `POST` | `/api/orders/{id}/pay` | 编排管线支付 |
 | `POST` | `/api/orders/{id}/verify` | 查询订阅是否生效 |
 | `GET` | `/api/events/orders/{id}/stream` | SSE 实时状态 |
-| `POST` | `/api/orders/{id}/team/quote` | Team 报价 |
-| `POST` | `/api/orders/{id}/team/prepare` | Team 支付前准备 |
-| `POST` | `/api/orders/{id}/team/poll` | Team 轮询 |
+| `GET` | `/api/team-billing` | 查看 Team 账单连接器的配置状态 |
+| `GET` | `/api/team-billing/order` | 凭原建单 `Idempotency-Key` 找回 Team 订单 |
 | `POST` | `/api/promo/eligibility` | promo 资格查询 |
 | `GET` | `/api/settings/proxies` | 出口网关配置 |
 | `POST` | `/api/settings/proxies/parse` | 解析代理串 |

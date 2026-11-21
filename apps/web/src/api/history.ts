@@ -1,4 +1,5 @@
-import type { Order } from "./client";
+import type { Order, TeamOrderInput } from "./client";
+import { teamDraftFromInput, teamOrderInput } from "../plans";
 
 export interface HistoryRecord {
   id: string;
@@ -13,6 +14,57 @@ export interface HistoryRecord {
 
 const KEY = "gss.history.v1";
 const MAX = 50;
+const TEAM_ORDER_KEY = "gss.team.order-id";
+
+export type TeamOrderReference =
+  | { id: string; key?: string; draft?: never }
+  | { id?: never; key: string; draft: TeamOrderInput };
+
+let lastTeamReference: TeamOrderReference | null = null;
+let teamStorageState: "available" | "read-error" | "write-error" = "available";
+
+export function isTeamOrderStorageAvailable(): boolean {
+  return teamStorageState === "available";
+}
+
+function parseTeamOrderReference(raw: string | null): TeamOrderReference | null {
+  if (!raw) return null;
+  if (!raw.startsWith("{")) return { id: raw }; // Earlier tabs stored just the order ID.
+  try {
+    const value = JSON.parse(raw);
+    const key = typeof value?.key === "string" && value.key.trim() ? value.key : undefined;
+    if (typeof value?.id === "string" && value.id) return { id: value.id, key };
+    if (!key || value?.draft?.plan !== "team" || typeof value.draft.seat_quantity !== "number") return null;
+    return { key, draft: teamOrderInput(teamDraftFromInput(value.draft)) };
+  } catch { return null; }
+}
+
+export function readTeamOrderReference(): TeamOrderReference | null {
+  // A failed write or removal leaves a newer value (including null) in this document.
+  if (teamStorageState === "write-error") return lastTeamReference;
+  try {
+    lastTeamReference = parseTeamOrderReference(sessionStorage.getItem(TEAM_ORDER_KEY));
+    teamStorageState = "available";
+  } catch {
+    teamStorageState = "read-error";
+  }
+  return lastTeamReference;
+}
+
+export function storeTeamOrderReference(ref: TeamOrderReference | null): boolean {
+  const record = ref?.draft
+    ? { key: ref.key, draft: teamOrderInput(teamDraftFromInput(ref.draft)) }
+    : ref && { id: ref.id, key: ref.key };
+  lastTeamReference = record;
+  try {
+    if (record === null) sessionStorage.removeItem(TEAM_ORDER_KEY);
+    else sessionStorage.setItem(TEAM_ORDER_KEY, JSON.stringify(record));
+    teamStorageState = "available";
+  } catch {
+    teamStorageState = "write-error";
+  }
+  return isTeamOrderStorageAvailable();
+}
 
 export const SUCCESS_STATUSES = ["delivered", "active"];
 export const FAILED_STATUSES = ["failed", "rejected"];

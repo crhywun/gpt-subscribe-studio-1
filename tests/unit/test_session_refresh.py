@@ -160,6 +160,9 @@ class _StubPaymentClient:
     def __init__(self) -> None:
         self.calls: list[str] = []
 
+    def apply_region_defaults(self, country: str) -> None:
+        self.calls.append("region")
+
     def refresh_session(self) -> bool:
         self.calls.append("refresh")
         return True

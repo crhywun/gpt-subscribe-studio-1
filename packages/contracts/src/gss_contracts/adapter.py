@@ -65,6 +65,7 @@ class CheckoutResult:
     checkout_kind: str = "custom"
     confirm_return_url: str = ""
     effective_proxy: Optional[str] = field(default=None, repr=False)
+    refreshed_session: Optional[str] = field(default=None, repr=False)
 
 
 @runtime_checkable
@@ -102,6 +103,7 @@ class PaymentRequest:
     billing: Optional[Dict[str, str]] = None
     plan: Optional[str] = None
     team_context: Optional[Dict[str, Any]] = None
+    checkout_kind: str = "custom"
     passive_captcha_token: Optional[str] = None
     rv_timestamp: Optional[str] = None
 
@@ -164,6 +166,9 @@ class PromoEligibility:
     is_free: bool
     plus_eligible: bool
     campaigns: List[PromoCampaignInfo] = field(default_factory=list)
+    default_offer_id: Optional[str] = None
+    offer_ids: List[str] = field(default_factory=list)
+    applied_promo: Optional[Dict[str, Any]] = None
 
 
 @runtime_checkable

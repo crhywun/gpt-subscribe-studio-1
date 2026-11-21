@@ -13,41 +13,31 @@ import {
   TextInput,
   Timeline,
   Checkbox,
-  SegmentedControl,
 } from "@mantine/core";
 import { IconAlertCircle, IconCheck, IconClock, IconX } from "@tabler/icons-react";
 import { useEffect, useState } from "react";
 
 import { CheckoutLinkCard } from "./CheckoutLinkCard";
 import { PlusProtocolPayPanel } from "./PlusProtocolPayPanel";
-import { StripeCardFields, type StripeCardHandle } from "../card-payment/CardFields";
 
-import { formatAmount, payProtocol, payOrder, getOrder, verifyOrder, type BillingInput, type ProtocolPayResult, type Order } from "../api/client";
+import { formatAmount, payProtocol, type BillingInput, type ProtocolPayResult } from "../api/client";
 import { randomBillingExample } from "../card-payment/billingExamples";
 
 interface Props {
   orderId: string;
   bindBeforePay?: boolean;
-  browserPayment?: boolean;
   submissionDisabled?: boolean;
   /** 订单创建时选的地区，用于预填账单国家 */
   country: string;
-  /** 应付金额（最小货币单位）与币种，来自 /team/quote */
+  /** 应付金额（最小货币单位）与币种，来自结账报价 */
   amount?: string | null;
   currency?: string | null;
   quotationError?: string | null;
   /** 本轮实际使用的出口（只显示国家与 ISP，不显示账号密码） */
   exitLabel?: string;
-  /** Stripe 公钥；有它才能挂载 Stripe 输入框 */
-  publishableKey?: string | null;
   checkoutUrl?: string | null;
   /** 从 accessToken 解析出的账户邮箱，用于预填账单邮箱 */
   sessionEmail?: string | null;
-  /** 订单是否带优惠活动：带的话浏览器 pm_ 要声明 allow_redisplay */
-  requireSaveChoice?: boolean;
-  /** 取 pm_ 的方式；由上层持有，提链前就能选 */
-  pmMode: "server" | "stripe";
-  onPmMode?: (mode: "server" | "stripe") => void;
   disabled?: boolean;
   onBusyChange?: (busy: boolean) => void;
   onDone?: (result: ProtocolPayResult) => void;
@@ -129,8 +119,7 @@ const STEPS = [
 
 function LegacyProtocolPayPanel({
   orderId, country, amount, currency, quotationError, exitLabel, sessionEmail,
-  publishableKey, pmMode, onPmMode, requireSaveChoice = false,
-  checkoutUrl, disabled, submissionDisabled, browserPayment = false, onBusyChange, onDone, onRefreshQuote,
+  checkoutUrl, disabled, submissionDisabled, onBusyChange, onDone, onRefreshQuote,
 }: Props) {
   const [card, setCard] = useState<CardDraft>(EMPTY_CARD);
   // 账单地址在五个免税州里随机生成（避免每次同一地址）；
@@ -142,10 +131,9 @@ function LegacyProtocolPayPanel({
       line1: "", city: "", state: "", postal_code: "",
       country: country || "US",
     };
-    return browserPayment ? base : randomBillingExample(base);
+    return randomBillingExample(base);
   });
   // 取 pm_ 的方式由上层持有（提链前就能选），这里只保留输入框句柄
-  const [stripeCard, setStripeCard] = useState<StripeCardHandle | null>(null);
   const [proxy, setProxy] = useState("");
   // 协议链路的可选环节，全部默认关闭 = 与 scripts/run_cards.py 一致的批量模式
   const [steps, setSteps] = useState({
@@ -157,22 +145,6 @@ function LegacyProtocolPayPanel({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<ProtocolPayResult | null>(null);
-  const [paymentSubmitted, setPaymentSubmitted] = useState(false);
-  function applyBrowserOrder(next: Order) {
-    const state = ["active", "delivered"].includes(next.status) ? "paid"
-      : next.status === "requires_action" ? "challenge_required"
-      : next.status === "failed" ? "card_declined" : "pending";
-    const out: ProtocolPayResult = { state, message: next.last_error, order: next };
-    setResult(out); onDone?.(out);
-  }
-  async function queryBrowserPayment() {
-    if (busy || disabled) return;
-    setBusy(true); setError(null);
-    try { applyBrowserOrder(await verifyOrder(orderId)); }
-    catch (err) { setError(err instanceof Error ? err.message : "支付状态读取失败"); }
-    finally { setBusy(false); }
-  }
-
   useEffect(() => {
     onBusyChange?.(busy);
     return () => { onBusyChange?.(false); };
@@ -184,7 +156,7 @@ function LegacyProtocolPayPanel({
     setBilling({ ...billing, [field]: event.currentTarget.value });
 
   async function run() {
-    if (disabled || busy || (browserPayment && (paymentSubmitted || submissionDisabled))) return;
+    if (disabled || busy || submissionDisabled) return;
     setError(null);
     setResult(null);
 
@@ -201,43 +173,7 @@ function LegacyProtocolPayPanel({
     const payloadBilling = { ...billing, country: (billing.country || "US").toUpperCase() };
     const shared = { billing: payloadBilling, proxy: proxy.trim() || undefined, steps };
 
-    // ── 方式一：浏览器 Stripe 输入框换 pm_ ──────────────
-    if (pmMode === "stripe") {
-      if (!stripeCard) {
-        return setError("Stripe 输入框还没准备好，请等几秒或刷新页面再试。");
-      }
-      setBusy(true);
-      try {
-        const pmId = await stripeCard.tokenize({
-          name: payloadBilling.name,
-          email: payloadBilling.email || undefined,
-          line1: payloadBilling.line1,
-          city: payloadBilling.city,
-          state: payloadBilling.state,
-          postal_code: payloadBilling.postal_code,
-          country: payloadBilling.country,
-        });
-        if (browserPayment) {
-          setPaymentSubmitted(true);
-          try { applyBrowserOrder(await payOrder(orderId, pmId, payloadBilling)); }
-          catch (err) {
-            const latest = await getOrder(orderId).catch(() => null);
-            if (latest && latest.status !== "awaiting_payment") applyBrowserOrder(latest);
-            throw err;
-          }
-        } else {
-          const out = await payProtocol(orderId, { ...shared, payment_method_id: pmId });
-          setResult(out); onDone?.(out);
-        }
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "Stripe 输入框支付失败");
-      } finally {
-        setBusy(false);
-      }
-      return;
-    }
-
-    // ── 方式二：服务端提交卡号（协议模式）──────────────
+    // ── 服务端提交卡号（协议模式）──────────────
     const number = card.number.replace(/[\s-]/g, "");
     if (!/^\d{12,19}$/.test(number)) return setError("卡号格式不对（12–19 位数字）。");
     if (!/^\d{3,4}$/.test(card.cvc)) return setError("CVC 格式不对（3–4 位）。");
@@ -307,71 +243,28 @@ function LegacyProtocolPayPanel({
         )}
       </Paper>
 
-      {!browserPayment && <CheckoutLinkCard url={checkoutUrl} />}
+      <CheckoutLinkCard url={checkoutUrl} />
 
-      {browserPayment ? <Alert color="blue">输入框模式：卡号只进入 Stripe 安全输入框，浏览器取得支付方式后由服务端确认付款。</Alert> : <><Alert color="blue" variant="light" icon={<IconAlertCircle size={18} />} title="两种提交方式">
+      <Alert color="blue" variant="light" icon={<IconAlertCircle size={18} />} title="协议提交">
         <Text size="xs">
-          <b>协议提交</b>：卡号发到本服务，服务端直接向 Stripe 换 pm_。可批量、无人值守，
-          卡号不落库、不打日志。
-        </Text>
-        <Text size="xs" mt={4}>
-          <b>Stripe 输入框</b>：卡号只进入 Stripe 的 iframe，浏览器直接换 pm_，
-          指纹与 Radar 信号和真实用户一致。
-        </Text>
-        <Text size="xs" mt={4} c="dimmed">
-          两种方式的服务端链路相同：pm_ → ctoken_ → confirm → PaymentIntent。
+          卡号发到本服务，服务端直接向 Stripe 换 pm_。可批量、无人值守，卡号不落库、不打日志。
         </Text>
       </Alert>
 
-      <SegmentedControl
-        fullWidth
-        mb="md"
-        value={pmMode}
-        onChange={(value) => onPmMode?.(value as "server" | "stripe")}
-        disabled={busy || disabled}
-        data={[
-          { value: "server", label: "协议提交（服务端提交卡号）" },
-          { value: "stripe", label: "Stripe 输入框（浏览器换 pm_）" },
-        ]}
-      /></>}
-
-      {pmMode === "stripe" ? (
-        <Paper withBorder p="md" radius="md">
-          <Stack gap="sm">
-            {publishableKey ? (
-              <StripeCardFields
-                publishableKey={publishableKey}
-                amount={amount}
-                currency={currency}
-                checkoutUrl={checkoutUrl}
-                requirePaymentMethod
-                requireSaveChoice={requireSaveChoice}
-                disabled={busy || disabled || (browserPayment && paymentSubmitted)}
-                onReady={setStripeCard}
-              />
-            ) : (
-              <Alert color="orange" variant="light" icon={<IconAlertCircle size={16} />}>
-                这个订单没有 publishable_key，挂不了 Stripe 输入框。请改用「协议提交」。
-              </Alert>
-            )}
-          </Stack>
-        </Paper>
-      ) : (
-        <Paper withBorder p="md" radius="md">
-          <Stack gap="sm">
-            <TextInput label="卡号" value={card.number} onChange={changeCard("number")}
-              inputMode="numeric" autoComplete="off" disabled={busy || disabled} placeholder="4242424242424242" />
-            <SimpleGrid cols={{ base: 1, xs: 3 }}>
-              <TextInput label="到期月份" placeholder="MM" value={card.exp_month}
-                onChange={changeCard("exp_month")} inputMode="numeric" maxLength={2} disabled={busy || disabled} />
-              <TextInput label="到期年份" placeholder="YYYY" value={card.exp_year}
-                onChange={changeCard("exp_year")} inputMode="numeric" maxLength={4} disabled={busy || disabled} />
-              <PasswordInput label="CVC" value={card.cvc} onChange={changeCard("cvc")}
-                inputMode="numeric" maxLength={4} disabled={busy || disabled} />
-            </SimpleGrid>
-          </Stack>
-        </Paper>
-      )}
+      <Paper withBorder p="md" radius="md">
+        <Stack gap="sm">
+          <TextInput label="卡号" value={card.number} onChange={changeCard("number")}
+            inputMode="numeric" autoComplete="off" disabled={busy || disabled} placeholder="4242424242424242" />
+          <SimpleGrid cols={{ base: 1, xs: 3 }}>
+            <TextInput label="到期月份" placeholder="MM" value={card.exp_month}
+              onChange={changeCard("exp_month")} inputMode="numeric" maxLength={2} disabled={busy || disabled} />
+            <TextInput label="到期年份" placeholder="YYYY" value={card.exp_year}
+              onChange={changeCard("exp_year")} inputMode="numeric" maxLength={4} disabled={busy || disabled} />
+            <PasswordInput label="CVC" value={card.cvc} onChange={changeCard("cvc")}
+              inputMode="numeric" maxLength={4} disabled={busy || disabled} />
+          </SimpleGrid>
+        </Stack>
+      </Paper>
 
       <Paper withBorder p="md" radius="md">
         <Stack gap="sm">
@@ -380,15 +273,14 @@ function LegacyProtocolPayPanel({
             <Group gap="xs">
               <Badge variant="light">{billing.country} / {billing.state}</Badge>
               <Button type="button" size="xs" variant="light" data-testid="random-billing-address"
-                disabled={busy || disabled || (browserPayment && paymentSubmitted)}
+                disabled={busy || disabled}
                 onClick={() => setBilling((current) => randomBillingExample(current))}>随机生成地址</Button>
             </Group>
           </Group>
-          {!browserPayment && <><Text size="xs" c="dimmed">
+          <Text size="xs" c="dimmed">
             默认从五个免税州（AK / DE / MT / NH / OR）随机生成，可手动修改。
             邮箱取自 accessToken 解析结果，会作为 Stripe 收据地址。
           </Text>
-          </>}
           <Text size="xs" c="dimmed">账单国家独立于订单地区。随机地址保留姓名和邮箱，可继续手动修改；订单币种保持不变。</Text>
           <SimpleGrid cols={{ base: 1, xs: 2 }}>
             <TextInput label="持卡人姓名" value={billing.name} onChange={changeBilling("name")} disabled={busy || disabled} />
@@ -413,12 +305,12 @@ function LegacyProtocolPayPanel({
             <TextInput label="州 / 省" value={billing.state} onChange={changeBilling("state")} disabled={busy || disabled} />
             <TextInput label="邮编" value={billing.postal_code} onChange={changeBilling("postal_code")} disabled={busy || disabled} />
             <TextInput label="账单国家" value={billing.country} onChange={changeBilling("country")}
-              maxLength={2} disabled={busy || disabled || (browserPayment && paymentSubmitted)} />
+              maxLength={2} disabled={busy || disabled} />
           </SimpleGrid>
         </Stack>
       </Paper>
 
-      {!browserPayment && <><Paper withBorder p="md" radius="md">
+      <Paper withBorder p="md" radius="md">
         <Stack gap="xs">
           <Group justify="space-between">
             <Text fw={600} size="sm">额外环节（默认全关）</Text>
@@ -453,7 +345,7 @@ function LegacyProtocolPayPanel({
         minRows={1}
         maxRows={2}
         disabled={busy || disabled}
-      /></>}
+      />
 
       <Group justify="space-between" align="center">
         <Text size="xs" c="dimmed">
@@ -465,15 +357,14 @@ function LegacyProtocolPayPanel({
           type="button"
           size="md"
           loading={busy}
-          disabled={disabled || busy || !price || (browserPayment && (paymentSubmitted || submissionDisabled))}
+          disabled={disabled || busy || !price}
           onClick={() => void run()}
         >
           {busy ? "提交中…" : !price ? "等待报价" : `确认支付 ${price}`}
         </Button>
       </Group>
 
-      {browserPayment && paymentSubmitted && <Button type="button" variant="default" disabled={busy || disabled} onClick={() => void queryBrowserPayment()}>查询支付状态</Button>}
-      {busy && !browserPayment && (
+      {busy && (
         <Paper withBorder p="md" radius="md">
           <Text size="sm" fw={600} mb="xs">服务端正在跑这条链路</Text>
           <Timeline active={3} bulletSize={18} lineWidth={2}>
@@ -492,7 +383,7 @@ function LegacyProtocolPayPanel({
         </Alert>
       )}
 
-      {result && view && !browserPayment && (
+      {result && view && (
         <Alert color={view.color} variant="light" icon={view.icon} title={view.title} role="status">
           <Stack gap={6}>
             <Text size="sm">{view.hint}</Text>
@@ -502,7 +393,6 @@ function LegacyProtocolPayPanel({
           </Stack>
         </Alert>
       )}
-      {result && browserPayment && <Alert color={result.state === "paid" ? "green" : "blue"} role="status">{result.message || `支付状态：${result.order?.status || result.state}`}</Alert>}
     </Stack>
   );
 }
