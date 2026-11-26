@@ -10,6 +10,8 @@ export interface TeamQuote {
   max_discounted_seats?: number | null;
 }
 
+export type CheckoutFlow = "protocol" | "connector";
+
 export interface Order {
   id: string;
   status: string;
@@ -33,7 +35,9 @@ export interface Order {
   next_action?: { type?: string; url?: string | null; client_secret?: string | null; challenge_type?: string; checkout_url?: string } | null;
   subscription?: { active: boolean; expires_at?: string | null; channel?: string | null } | null;
   checkout_kind?: string | null;
+  checkout_flow?: CheckoutFlow | null;
   team_quote?: TeamQuote | null;
+  team_promo_requested?: boolean | null;
   seat_quantity?: number | null;
   workspace_name?: string | null;
   promo_code?: string | null;
@@ -89,12 +93,20 @@ async function readError(res: Response): Promise<string> {
   return detail?.detail?.message ?? detail?.detail ?? `请求失败（${res.status}）`;
 }
 
-export interface TeamOrderInput {
+// Only these non-credential fields may enter a recoverable Team draft.
+export interface TeamOrderTerms {
   plan: "team";
   workspace_name: string;
   seat_quantity: number;
   price_interval: "month" | "year";
   billing_country: string;
+  promo_code?: string;
+}
+
+export interface TeamOrderInput extends TeamOrderTerms {
+  checkout_flow?: CheckoutFlow;
+  session?: string;
+  session_login_id?: string;
 }
 
 interface SessionOrderInput {
@@ -112,13 +124,22 @@ interface SessionOrderInput {
 export function createOrder(input: SessionOrderInput): Promise<Order>;
 export function createOrder(input: TeamOrderInput, idempotencyKey: string): Promise<Order>;
 export async function createOrder(input: SessionOrderInput | TeamOrderInput, idempotencyKey?: string): Promise<Order> {
-  if (input.plan === "team" && !idempotencyKey) throw new Error("Team 订单缺少请求标识。");
+  if (input.plan === "team" && !idempotencyKey?.trim()) throw new Error("Team 订单缺少请求标识。");
+  const flow = input.plan === "team" ? input.checkout_flow ?? "protocol" : undefined;
+  if (input.plan === "team" && flow === "protocol" && !input.session?.trim() && !input.session_login_id?.trim()) {
+    throw new Error("请登录或粘贴 ChatGPT session。");
+  }
   const body = input.plan === "team" ? {
     plan: input.plan,
+    checkout_flow: flow,
+    ...(flow === "protocol" ? input.session_login_id?.trim()
+      ? { session_login_id: input.session_login_id.trim() }
+      : { session: input.session?.trim() } : {}),
     workspace_name: input.workspace_name,
     seat_quantity: input.seat_quantity,
     price_interval: input.price_interval,
     billing_country: input.billing_country,
+    promo_code: input.promo_code?.trim() || undefined,
   } : {
     plan: input.plan,
     billing_country: input.billing_country,
@@ -283,13 +304,15 @@ function teamLookupInit(lookup: TeamLookup): RequestInit {
     headers: lookup.idempotencyKey ? { "Idempotency-Key": lookup.idempotencyKey } : undefined };
 }
 
-export async function getTeamOrderByKey(idempotencyKey: string, signal?: AbortSignal): Promise<Order | undefined> {
+export async function getTeamOrderByKey(idempotencyKey: string, signal?: AbortSignal, flow: CheckoutFlow = "connector"): Promise<Order | undefined> {
   if (!idempotencyKey.trim()) throw new Error("Team 订单缺少请求标识。");
-  const res = await fetch("/api/team-billing/order", { ...teamLookupInit({ idempotencyKey, signal }), method: "GET" });
+  const url = flow === "protocol" ? "/api/orders/attempt" : "/api/team-billing/order";
+  const res = await fetch(url, { ...teamLookupInit({ idempotencyKey, signal }), method: "GET" });
   if (res.status === 404) return undefined;
   if (!res.ok) throw new Error(await readError(res));
   const order = await res.json();
   if (typeof order?.id !== "string" || !order.id || order.plan !== "team") throw new Error("服务商返回的 Team 订单无效。");
+  if ((order.checkout_flow ?? "connector") !== flow) throw new Error("返回的 Team 订单结账方式不符。");
   return order as Order;
 }
 
@@ -378,8 +401,8 @@ export async function bindAndPayProtocol(orderId: string, input: BindAndPayProto
   return (await res.json()) as BindAndPayProtocolResult;
 }
 
-export async function getBindAndPayProtocol(orderId: string): Promise<BindAndPayProtocolResult> {
-  const res = await fetch(`/api/orders/${encodeURIComponent(orderId)}/bind-and-pay-protocol`);
+export async function getBindAndPayProtocol(orderId: string, signal?: AbortSignal): Promise<BindAndPayProtocolResult> {
+  const res = await fetch(`/api/orders/${encodeURIComponent(orderId)}/bind-and-pay-protocol`, signal ? { signal, cache: "no-store" } : undefined);
   if (!res.ok) throw new Error(await readError(res));
   return (await res.json()) as BindAndPayProtocolResult;
 }

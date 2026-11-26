@@ -27,6 +27,8 @@ class OrderView:
     next_action: Optional[Dict[str, Any]] = None
     subscription: Optional[SubscriptionInfo] = None
     checkout_kind: Optional[str] = None
+    checkout_flow: Optional[str] = None
+    team_request_identity: Optional[str] = None
     seat_quantity: Optional[int] = None
     workspace_name: Optional[str] = None
     team_requested_terms: Optional[TeamTerms] = None

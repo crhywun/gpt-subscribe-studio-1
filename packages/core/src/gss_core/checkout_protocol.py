@@ -294,9 +294,10 @@ def _intent(client: ChatGPTClient, context: dict, *, read_only: bool) -> dict:
 def run_checkout_protocol(client: ChatGPTClient, context: dict, spec: dict, *, card: dict | None = None,
                           billing: dict | None = None, read_only: bool = False) -> dict:
     checkout_id = str(context.get("checkout_id") or spec.get("checkout_id") or "")
-    if har_engine_enabled() and not checkout_id.startswith("cs_"):
-        # 2026-10-29 HAR 逐请求复刻（含指纹与遥测）；GSS_PLUS_ENGINE=legacy 回退旧链路。
-        # cs_ 形态的 custom checkout 需要先 finalize，仍走旧链路。
+    if spec.get("plan") == "team" or context.get("plan") == "team" or (
+            har_engine_enabled() and not checkout_id.startswith("cs_")):
+        # Team always uses the verified oaics_ HAR contract. The Plus legacy
+        # switch is not a Team fallback, and no cs_ finalize API is inferred.
         return run_har_context(client, context, spec, card=card, billing=billing, read_only=read_only)
     stage = "checkout"
     terminal = context.get("terminal_result")

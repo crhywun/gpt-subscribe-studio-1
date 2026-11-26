@@ -1,4 +1,4 @@
-import { Alert, Badge, Button, Group, Paper, Stack, Text, Textarea } from "@mantine/core";
+import { Alert, Anchor, Badge, Button, Group, Paper, Stack, Text, Textarea } from "@mantine/core";
 import { useEffect, useState } from "react";
 import { getSessionLogin, startSessionLogin, useLoginSession, type SessionLoginEntry, type SessionLoginJob } from "../api/client";
 
@@ -68,6 +68,10 @@ export function SessionLoginPanel({ country, disabled, onUse }: Props) {
     <Paper withBorder p="md" radius="md">
       <Stack gap="sm">
         <Text fw={600}>账号密码＋2FA 重登</Text>
+        <Text size="sm" c="dimmed">
+          在 ChatGPT 网页输入邮箱后，若验证码页提供密码选项，选择用密码登录，再按提示输入密码和验证器生成的动态码。{" "}
+          <Anchor href="https://chatgpt.com/auth/login" target="_blank" rel="noopener noreferrer">打开 ChatGPT 登录页</Anchor>
+        </Text>
         <Textarea label="账号列表" description="每行三列：邮箱、密码、2FA 密钥；支持 Tab、空白或 ---- 分隔，每批最多 20 个。"
           placeholder="邮箱----密码----2FA密钥" value={lines}
           onChange={(event) => setLines(event.currentTarget.value)} minRows={3} maxRows={8} autosize

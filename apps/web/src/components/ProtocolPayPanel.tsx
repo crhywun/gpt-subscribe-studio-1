@@ -20,11 +20,13 @@ import { useEffect, useState } from "react";
 import { CheckoutLinkCard } from "./CheckoutLinkCard";
 import { PlusProtocolPayPanel } from "./PlusProtocolPayPanel";
 
-import { formatAmount, payProtocol, type BillingInput, type ProtocolPayResult } from "../api/client";
+import { formatAmount, payProtocol, type BillingInput, type BindAndPayProtocolResult, type ProtocolPayResult } from "../api/client";
 import { randomBillingExample } from "../card-payment/billingExamples";
 
 interface Props {
   orderId: string;
+  plan?: "plus" | "team";
+  initialResult?: BindAndPayProtocolResult | null;
   bindBeforePay?: boolean;
   submissionDisabled?: boolean;
   /** 订单创建时选的地区，用于预填账单国家 */

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Literal, Optional
 
 from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
@@ -19,6 +19,7 @@ class ModeIn(BaseModel):
 class OrderCreateRequest(BaseModel):
     plan: str
     billing_country: str
+    checkout_flow: Literal["protocol", "connector"] = "protocol"
     mode: ModeIn = Field(default_factory=ModeIn)
     session: Optional[str] = Field(default=None, repr=False)
     session_login_id: Optional[str] = Field(default=None, max_length=80)
@@ -87,7 +88,9 @@ class OrderOut(BaseModel):
     next_action: Optional[Dict[str, Any]] = None
     subscription: Optional[SubscriptionOut] = None
     checkout_kind: Optional[str] = None
+    checkout_flow: Optional[Literal["protocol", "connector"]] = None
     team_quote: Optional[TeamQuote] = None
+    team_promo_requested: Optional[bool] = None
     seat_quantity: Optional[int] = None
     workspace_name: Optional[str] = None
     promo_code: Optional[str] = None

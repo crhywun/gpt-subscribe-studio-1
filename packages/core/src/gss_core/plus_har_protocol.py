@@ -1,18 +1,19 @@
-"""Plus protocol checkout and payment using the 2026-11-14 half-price contract.
+"""Plus protocol checkout using the 2026-11-25 nonzero payment contract.
 
-Reference SHA-256: 72aa07e9b852c311a85f41114859ef68d69647da748d965f5225978a698f2bf8.
+Reference SHA-256: 66ac0adae244469dff3111e8b589ffa509b99286be41a1682a9828891ce4425a.
 Original 1-based record anchors:
-    21 checkout create, 27 checkout read, 50 initial Elements,
-    64/81/103 consumer lookup, 182 card metadata, 234 taxes,
-    239 refreshed Elements, 243 tax ID, 259 confirmation token,
-    288 ChatGPT confirm, 290 PaymentIntent confirm,
-    298 complete/paid, 303 subscription ACK, 457 Plus entitlement.
+    42 checkout create, 45 checkout read, 71 Elements,
+    91/100/118 consumer lookup, 207 card metadata, 259 taxes,
+    262 tax ID, 280 confirmation token, 319 ChatGPT confirm,
+    328 PaymentIntent decline, 332 final checkout read.
 
-The live session supplies browser identity. Ephemeral IDs and credentials come
-from this checkout; historical security tokens are not replayed. Zero-total
-SetupIntent behavior is retained separately from this nonzero reference case.
-The event catalog describes sampled field structure, not proof of browser UI
-execution or complete coverage of the ChatGPT CES event channels.
+This capture has one Elements session with an unchanged 2000 USD-minor quote.
+The checkout's ordered payment-method list supplies both Elements and CToken.
+Additional read-only quote/Intent checks protect financial writes; they are
+implementation safeguards, not requests observed in this reference capture.
+The live session supplies identity and ephemeral credentials. Historical
+credentials are not replayed. Zero-total SetupIntent, successful subscription
+settlement and interrupted-request recovery retain their separate contracts.
 """
 from __future__ import annotations
 
@@ -25,7 +26,7 @@ import uuid
 from decimal import Decimal
 from threading import RLock
 from typing import Any, Dict, Optional
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 
@@ -196,6 +197,9 @@ class PlusHarProtocol:
         self.last_error: Dict[str, str] = {}
         self.raw: Dict[str, Any] = {}
         self._operations = operation_context if operation_context is not None else {}
+        self.customer_id = str(self._operations.get("customer_id") or "")
+        self.payment_method_types = list(self._operations.get("plus_payment_method_types") or ["link", "card"])
+        self._elements_quote: Optional[tuple] = None
         self._write_lock = self._operations.setdefault("har_write_lock", RLock())
 
     def _checkpoint(self) -> None:
@@ -205,6 +209,10 @@ class PlusHarProtocol:
         if self.amount_verified:
             self._operations.update(amount_minor=self.amount_minor, currency=self.currency,
                 amount=Decimal(self.amount_minor) / _factor(self.currency), quoted=True)
+        if self.customer_id:
+            self._operations["customer_id"] = self.customer_id
+        if self.raw.get("payment_method_id"):
+            self._operations["payment_method_id"] = self.raw["payment_method_id"]
         if self.ctoken:
             self._operations["confirmation_token"] = self.ctoken
         if self.intent_id:
@@ -461,6 +469,173 @@ class PlusHarProtocol:
         self.raw["create"] = payload
         return payload
 
+    def _plus_payment_binding(self) -> Dict[str, Any]:
+        return {"plan": self.plan, "checkout_id": self.checkout_id, "publishable_key": self.publishable_key,
+                "account_id": self.expected_account, "processor": self.processor,
+                "currency": self.currency, "amount_minor": self.amount_minor,
+                "customer_id": self.customer_id}
+
+    def _check_plus_token_binding(self, *, required: bool = True) -> None:
+        binding = self._operations.get("plus_token_binding")
+        if binding is None and not required:
+            return
+        if not isinstance(binding, dict) or binding != self._plus_payment_binding():
+            raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Plus 原 CToken 的报价或付款身份不匹配")
+
+    def _same_plus_payment_quote(self, page: Dict[str, Any]) -> None:
+        self._validate_plus_checkout(page, check_amount=True)
+        if not self.amount_verified or self.expected_amount_minor != self.amount_minor:
+            raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Plus 报价等待当前金额确认")
+        if page.get("status") == "complete":
+            raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Plus 原结账已完成，请查询原付款结果")
+
+    def _validate_plus_intent_reference(self, intent_id: str, secret: str) -> None:
+        prefix = "pi_" if self.amount_minor else "seti_"
+        bound = self._operations.get("plus_intent_bound") or self.intent_id
+        if (not self.amount_verified or not intent_id.startswith(prefix)
+                or not secret.startswith(intent_id + "_secret_")
+                or (bound and intent_id != bound)
+                or (self.intent_secret and secret != self.intent_secret)):
+            raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Plus 商户确认与原付款 Intent 不匹配")
+
+    def _validate_plus_return(self, value: str) -> None:
+        parts = urlsplit(value)
+        query = parse_qs(parts.query)
+        expected = {"stripe_session_id": self.checkout_id,
+                    "processor_entity": self.processor, "plan_type": "plus"}
+        if (parts.scheme != "https" or parts.netloc != "chatgpt.com" or parts.path != "/checkout/verify"
+                or any(query.get(key) != [value] for key, value in expected.items())):
+            raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Plus 支付返回地址与原结账不匹配")
+
+    def _validate_plus_checkout(self, payload: Dict[str, Any], *, check_amount: bool = False,
+                                require_quote: bool = True) -> None:
+        """Bind Plus responses to this order before accepting a quote or success."""
+        if self.plan != "plus":
+            return
+        if payload.get("checkout_session_id") != self.checkout_id:
+            raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Plus 返回的结账会话与原订单不匹配")
+        for key, expected in (("publishable_key", self.publishable_key),
+                              ("account_id", self.expected_account), ("processor_entity", self.processor)):
+            actual = payload.get(key)
+            if actual and expected and actual != expected:
+                raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Plus 原结账身份发生变化")
+        state = payload.get("checkout_state") if isinstance(payload.get("checkout_state"), dict) else {}
+        billing = payload.get("billing_details") if isinstance(payload.get("billing_details"), dict) else {}
+        currencies = [str(value).upper() for value in (payload.get("currency"), state.get("currency"), billing.get("currency")) if value]
+        if (require_quote and not currencies) or any(value != self.currency for value in currencies):
+            raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Plus 结账报价币种与原订单不匹配")
+        if require_quote or check_amount:
+            amount = self._total_minor(payload)
+            if amount < 0:
+                raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Plus 结账应付总额未核实")
+        if check_amount:
+            expected = self.amount_minor if self.amount_verified else self.expected_amount_minor
+            if expected is None or amount != expected:
+                raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Plus 原结账金额与已确认报价不一致")
+        intent_id, secret, return_url = payment_intent_from_confirm(payload)
+        if self.intent_id and intent_id:
+            self._validate_plus_intent_reference(intent_id, secret)
+        if return_url:
+            self._validate_plus_return(return_url)
+
+    def _validate_plus_payment_references(self, payload: Dict[str, Any]) -> None:
+        """Compare present references, including expanded methods inside errors.
+
+        The current CToken preview has no id and a null customer; a declined PI
+        also has a null payment_method. Its error objects carry the actual PM.
+        Missing optional references add no identity claim; conflicting ones fail
+        before any candidate is saved to the original order.
+        """
+        methods = {str(value) for value in (
+            self._operations.get("payment_method_id"), self.raw.get("payment_method_id")) if value}
+        customers = {str(value) for value in (
+            self.customer_id, self._operations.get("customer_id")) if value}
+        nodes = [payload]
+        while nodes:
+            node = nodes.pop()
+            customer = node.get("customer")
+            customer = customer.get("id") if isinstance(customer, dict) else customer
+            if customer:
+                customers.add(str(customer))
+            for key in ("payment_method", "payment_method_preview"):
+                method = node.get(key)
+                if isinstance(method, dict):
+                    if method.get("id"):
+                        methods.add(str(method["id"]))
+                    customer = method.get("customer")
+                    customer = customer.get("id") if isinstance(customer, dict) else customer
+                    if customer:
+                        customers.add(str(customer))
+                elif method:
+                    methods.add(str(method))
+            for key in ("error", "last_payment_error", "last_setup_error", "payment_intent", "setup_intent"):
+                if isinstance(node.get(key), dict):
+                    nodes.append(node[key])
+        if len(customers) > 1 or any(not value.startswith("cus_") for value in customers):
+            raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Plus 付款 Customer 与原结账不匹配")
+        if len(methods) > 1 or any(not value.startswith("pm_") for value in methods):
+            raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Plus 付款支付方式与原 CToken 不匹配")
+
+    def _validate_plus_intent(self, intent: Dict[str, Any], *, candidate_id: Optional[str] = None,
+                              candidate_secret: Optional[str] = None) -> None:
+        intent_id = self.intent_id if candidate_id is None else candidate_id
+        secret = self.intent_secret if candidate_secret is None else candidate_secret
+        if (not isinstance(intent, dict) or intent.get("id") != intent_id or not self.amount_verified
+                or not secret.startswith(intent_id + "_secret_")):
+            raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Plus 原付款 Intent 尚未核实")
+        self._validate_plus_intent_reference(intent_id, secret)
+        if intent.get("client_secret") and intent["client_secret"] != secret:
+            raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Plus 付款 Intent 凭据发生变化")
+        expected_type = "payment_intent" if self.amount_minor else "setup_intent"
+        if intent.get("object") and intent["object"] != expected_type:
+            raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Plus 付款 Intent 类型与原报价不匹配")
+        if intent_id.startswith("pi_"):
+            amount = intent.get("amount")
+            if (not isinstance(amount, int) or isinstance(amount, bool) or amount != self.amount_minor
+                    or str(intent.get("currency") or "").upper() != self.currency):
+                raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Plus 付款 Intent 金额或币种与原报价不一致")
+        elif not intent_id.startswith("seti_") or self.amount_minor != 0:
+            raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Plus SetupIntent 与原零元报价不匹配")
+        self._validate_plus_payment_references(intent)
+
+    def _recover_plus_intent(self, page: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        if self.plan != "plus" or self.intent_id or not self._operations.get("app_confirmation_started"):
+            return None
+        intent_id, secret, return_url = payment_intent_from_confirm(page)
+        if not intent_id:
+            if page.get("status") == "complete":
+                raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Plus 完成结账的原付款 Intent 尚未核实")
+            return None
+        self._validate_plus_intent_reference(intent_id, secret)
+        if return_url:
+            self._validate_plus_return(return_url)
+        intent = self.client.retrieve_stripe_intent(intent_id=intent_id,
+            client_secret=secret, publishable_key=self.publishable_key)
+        self._validate_plus_intent(intent, candidate_id=intent_id, candidate_secret=secret)
+        self._operations["plus_intent_bound"] = intent_id
+        self.intent_id, self.intent_secret = intent_id, secret
+        if return_url:
+            self.confirm_return_url = return_url
+        self._checkpoint()
+        return intent
+
+    def _load_plus_payment_methods(self, page: Dict[str, Any]) -> None:
+        if self.plan != "plus" or "payment_method_types" not in page:
+            return
+        methods = page["payment_method_types"]
+        if (not isinstance(methods, list) or "card" not in methods
+                or any(not isinstance(value, str) or not re.fullmatch(r"[a-z][a-z0-9_]*", value) for value in methods)
+                or len(set(methods)) != len(methods)):
+            raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Plus 结账付款方式列表未核实")
+        original = self._operations.get("plus_payment_method_types")
+        if self._operations.get("token_started") and original is not None and methods != original:
+            raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Plus 原 CToken 的付款方式配置发生变化")
+        self.payment_method_types = list(methods)
+        self._operations["plus_payment_method_types"] = list(methods)
+
+    def _elements_quote_binding(self) -> tuple:
+        return (self.amount_minor, self.currency, tuple(self.payment_method_types), self.cuss_secret)
+
     def _read_checkout(self) -> Dict[str, Any]:
         route = f"/backend-api/payments/checkout/{self.processor}/{self.checkout_id}"
         response = self._app("GET", route, params={"supports_business_seat_offer": "true"})
@@ -471,6 +646,10 @@ class PlusHarProtocol:
         if status >= 400:
             raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR,
                               f"读取结账失败 HTTP {status}")
+        self._validate_plus_checkout(payload, check_amount=bool(self.intent_id or self.ctoken
+            or self._operations.get("token_started") or self._operations.get("app_confirmation_started")
+            or payload.get("status") == "complete"))
+        self._load_plus_payment_methods(payload)
         if payload.get("publishable_key"):
             self.publishable_key = str(payload["publishable_key"])
         if payload.get("customer_session_client_secret"):
@@ -482,6 +661,7 @@ class PlusHarProtocol:
             if isinstance(item, dict) and re.fullmatch(r"cpmt_[A-Za-z0-9_]+", str(item.get("id") or ""))
         ]
         self.raw["checkout"] = payload
+        self._recover_plus_intent(payload)
         return payload
 
     @staticmethod
@@ -502,8 +682,6 @@ class PlusHarProtocol:
             "deferred_intent[amount]": str(self.amount_minor),
             "deferred_intent[currency]": self.currency.lower(),
             "deferred_intent[setup_future_usage]": "off_session",
-            "deferred_intent[payment_method_types][0]": "card",
-            "deferred_intent[payment_method_types][1]": "link",
             "currency": self.currency.lower(),
             "key": self.publishable_key,
             "_stripe_version": STRIPE_API_VERSION,
@@ -514,6 +692,9 @@ class PlusHarProtocol:
             "browser_timezone": self.device.timezone,
             "type": "deferred_intent",
         }
+        methods = self.payment_method_types if self.plan == "plus" else ["card", "link"]
+        for index, method in enumerate(methods):
+            params[f"deferred_intent[payment_method_types][{index}]"] = method
         if self.cuss_secret:
             params["customer_session_client_secret"] = self.cuss_secret
         if self.elements_session_id:
@@ -537,10 +718,9 @@ class PlusHarProtocol:
             except Exception:  # noqa: BLE001
                 payload = {}
         self.raw.setdefault("elements", []).append(payload)
+        if int(getattr(response, "status_code", 0) or 0) >= 400 or not isinstance(payload, dict):
+            raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Stripe Elements 读取失败")
         session_id = str(payload.get("session_id") or "")
-        if session_id:
-            self.elements_session_id = session_id
-            self.device.elements_session_id = session_id
         customer = payload.get("customer")
         customer_id = ""
         if isinstance(customer, str):
@@ -554,18 +734,29 @@ class PlusHarProtocol:
                 if isinstance(session, dict):
                     inner = session.get("customer")
                     customer_id = str(inner.get("id") if isinstance(inner, dict) else inner or "")
-        if customer_id.startswith("cus_"):
+        # Validate this response's candidate before changing the persisted identity.
+        with self._write_lock:
+            originals = (self.customer_id, self._operations.get("customer_id"))
+            if not customer_id.startswith("cus_") or any(value and customer_id != value for value in originals):
+                raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Stripe Elements 付款 Customer 缺失或与原结账不匹配")
             self.customer_id = customer_id
+            self._operations["customer_id"] = customer_id
+        cap = payload.get("passive_captcha") if isinstance(payload.get("passive_captcha"), dict) else {}
+        challenge = {"site_key": str(cap.get("site_key") or ""),
+                     "rqdata": str(cap.get("rqdata") or "")}
+        if challenge != self.passive_captcha or (session_id and session_id != self.elements_session_id):
+            self._radar_cached = ""
+            if self.telemetry is not None:
+                self.telemetry.ctx.hcaptcha_token = ""
+        self.passive_captcha = challenge
+        if session_id:
+            self.elements_session_id = session_id
+            self.device.elements_session_id = session_id
         config_id = str(payload.get("config_id") or payload.get("elements_session_config_id") or "")
         if config_id:
             # The capture reuses this id in the confirmation token attribution.
             self.device.elements_session_config_id = config_id
-        cap = payload.get("passive_captcha") if isinstance(payload.get("passive_captcha"), dict) else {}
-        if cap:
-            self.passive_captcha = {
-                "site_key": str(cap.get("site_key") or ""),
-                "rqdata": str(cap.get("rqdata") or ""),
-            }
+        self._elements_quote = self._elements_quote_binding()
         if self.telemetry is not None:
             self.telemetry.ctx.customer_id = self.customer_id
             self.telemetry.ctx.amount = self.amount_minor
@@ -634,6 +825,8 @@ class PlusHarProtocol:
         if int(getattr(response, "status_code", 0) or 0) >= 400:
             raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "读取账单税费失败")
         session = payload.get("checkout_session") if isinstance(payload.get("checkout_session"), dict) else {}
+        self._validate_plus_checkout(session or payload)
+        self._load_plus_payment_methods(session or payload)
         if session.get("publishable_key"):
             self.publishable_key = str(session["publishable_key"])
         self.amount_minor = self._total_minor(session or payload)
@@ -643,12 +836,42 @@ class PlusHarProtocol:
         self.raw["taxes"] = payload
         logger.info("plus_har_taxes total=%s %s", self.amount_minor, self.currency)
 
-    def _update_tax_id(self) -> None:
+    def _update_tax_id(self) -> Optional[Dict[str, Any]]:
         body = {"checkout_session_id": self.checkout_id, "tax_id_info": None}
-        try:
-            self._app("POST", "/backend-api/payments/checkout/update_tax_id", json_body=body)
-        except Exception:  # noqa: BLE001
-            pass
+        response = self._app("POST", "/backend-api/payments/checkout/update_tax_id", json_body=body)
+        if int(getattr(response, "status_code", 0) or 0) >= 400:
+            raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Plus 税号更新未完成")
+        payload = _json(response)
+        self.raw["tax_id"] = payload
+        if payload.get("success") is False:
+            raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Plus 税号更新未完成")
+        # HAR #262 contains the final checkout quote. Read again only for an
+        # acknowledgement-only response, rather than replacing this fresh quote.
+        session = payload.get("checkout_session")
+        if not isinstance(session, dict) and "checkout_session_id" in payload:
+            session = payload
+        if isinstance(session, dict):
+            self._validate_plus_checkout(session, require_quote=False)
+            self._load_plus_payment_methods(session)
+            try:
+                self._total_minor(session)
+            except DomainError:
+                # A partial acknowledgement cannot replace a complete quote.
+                # The caller will obtain and validate a fresh checkout before CToken.
+                return
+            state = session.get("checkout_state") if isinstance(session.get("checkout_state"), dict) else {}
+            billing = session.get("billing_details") if isinstance(session.get("billing_details"), dict) else {}
+            if not any((session.get("currency"), state.get("currency"), billing.get("currency"))):
+                return None
+            self._validate_plus_checkout(session)
+            self.amount_minor = self._total_minor(session)
+            self.amount_verified = True
+            if session.get("customer_session_client_secret"):
+                self.cuss_secret = str(session["customer_session_client_secret"])
+            if self.telemetry is not None:
+                self.telemetry.ctx.amount = self.amount_minor
+            return session
+        return None
 
     # ── 4. radar token + confirmation token ────────────────────────
     def _radar_token(self) -> str:
@@ -708,7 +931,7 @@ class PlusHarProtocol:
         return proxy
 
     def _confirmation_token_form(self) -> Dict[str, Any]:
-        """confirmation_tokens 表单，字段对齐 2026-11-14 抓包。"""
+        """CToken form: current checkout methods and 2026-11-25 field structure."""
         b = self.billing
         time_on_page = int((time.time() - self.t0) * 1000)
         # 抓包：真实扣款走 always 且带 linkSignup；应付 0 元走 SetupIntent，
@@ -742,8 +965,6 @@ class PlusHarProtocol:
             "set_as_default_payment_method": "false",
             "client_context[currency]": self.currency.lower(),
             "client_context[mode]": "subscription",
-            "client_context[payment_method_types][0]": "link",
-            "client_context[payment_method_types][1]": "card",
             "client_attribution_metadata[client_session_id]": self.device.stripe_js_id,
             "client_attribution_metadata[merchant_integration_source]": "elements",
             "client_attribution_metadata[merchant_integration_subtype]": "payment-element",
@@ -755,6 +976,8 @@ class PlusHarProtocol:
             "key": self.publishable_key,
             "_stripe_version": STRIPE_API_VERSION,
         }
+        for index, method in enumerate(self.payment_method_types):
+            form[f"client_context[payment_method_types][{index}]"] = method
         elements = _ADDITIONAL_ELEMENTS if paid else [
             name for name in _ADDITIONAL_ELEMENTS if name != "linkSignup"]
         for index, name in enumerate(elements):
@@ -778,7 +1001,16 @@ class PlusHarProtocol:
 
     def _confirmation_token(self) -> str:
         if self.ctoken:
+            if self.plan == "plus":
+                self._check_plus_token_binding()
             return self.ctoken
+        if self.plan == "plus":
+            if (not self.amount_verified or self.expected_amount_minor != self.amount_minor
+                    or not self.customer_id.startswith("cus_")):
+                raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Plus CToken 报价或 Customer 尚未核实")
+            with self._write_lock:
+                self._check_plus_token_binding(required=False)
+                self._operations.setdefault("plus_token_binding", self._plus_payment_binding())
         form = self._confirmation_token_form()
         self.stage = "setup"
         if not self._begin_write("token_started"):
@@ -794,6 +1026,8 @@ class PlusHarProtocol:
         self.raw["ctoken"] = payload
         token = str(payload.get("id") or "")
         status = int(getattr(response, "status_code", 0) or 0)
+        if self.plan == "plus":
+            self._validate_plus_payment_references(payload)
         if status >= 400 or not token.startswith("ctoken_"):
             error = payload.get("error") if isinstance(payload.get("error"), dict) else {}
             self.last_error = _stripe_error(payload)
@@ -809,6 +1043,7 @@ class PlusHarProtocol:
         preview = payload.get("payment_method_preview")
         if isinstance(preview, dict) and str(preview.get("id") or "").startswith("pm_"):
             self.raw["payment_method_id"] = preview["id"]
+            self._operations["payment_method_id"] = preview["id"]
         return token
 
     # ── 5. confirm ─────────────────────────────────────────────────
@@ -826,6 +1061,9 @@ class PlusHarProtocol:
         return body
 
     def _app_confirm(self) -> Dict[str, Any]:
+        if self.plan == "plus":
+            self._check_plus_token_binding()
+            self._same_plus_payment_quote(self._read_checkout())
         body = self._confirm_body()
         self.stage = "payment"
         if not self._begin_write("app_confirmation_started"):
@@ -839,8 +1077,15 @@ class PlusHarProtocol:
             self.last_error = _stripe_error(payload)
             message = redact_sensitive(str(payload.get("message") or f"confirm HTTP {status}"))[:200]
             raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, message)
-        self.confirmed = payload
         intent_id, secret, return_url = payment_intent_from_confirm(payload)
+        if self.plan == "plus" and (intent_id or payload.get("status") == "success"):
+            expected_type = "payment_intent" if self.amount_minor else "setup_intent"
+            if payload.get("status") != "success" or payload.get("type") != expected_type:
+                raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Plus 商户确认 Intent 类型与原报价不匹配")
+            self._validate_plus_intent_reference(intent_id, secret)
+            self._validate_plus_return(return_url or self._return_url())
+            self._operations["plus_intent_bound"] = intent_id
+        self.confirmed = payload
         if return_url:
             self.confirm_return_url = return_url
         self.intent_id = intent_id
@@ -856,6 +1101,8 @@ class PlusHarProtocol:
         parts = urlsplit(value)
         if parts.scheme != "https" or parts.hostname != "chatgpt.com":
             raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "未取得可信的支付返回地址")
+        if self.plan == "plus":
+            self._validate_plus_return(value)
         if "source=" not in value:
             value += ("&" if "?" in value else "?") + "source=chatgpt_web_merged"
         return value
@@ -863,6 +1110,17 @@ class PlusHarProtocol:
     def _intent_confirm(self) -> Dict[str, Any]:
         if not self.intent_id or not self.intent_secret:
             return {}
+        if self.plan == "plus":
+            self._check_plus_token_binding(required=False)
+            page = self._read_checkout()
+            intent = self.client.retrieve_stripe_intent(intent_id=self.intent_id,
+                client_secret=self.intent_secret, publishable_key=self.publishable_key)
+            if not isinstance(intent, dict):
+                intent = {}
+            self._validate_plus_intent(intent)
+            self.raw["intent"] = intent
+            if self.read_only or page.get("status") == "complete" or not self._intent_resume_allowed(intent):
+                return intent
         kind = "payment_intents" if self.intent_id.startswith("pi_") else "setup_intents"
         form = {
             "return_url": self._return_url(),
@@ -886,6 +1144,17 @@ class PlusHarProtocol:
                 payload = response.json() or {}
             except Exception:  # noqa: BLE001
                 payload = {}
+        if self.plan == "plus":
+            if payload.get("id"):
+                self._validate_plus_intent(payload)
+            else:
+                error = payload.get("error")
+                if isinstance(error, dict):
+                    for key in ("payment_intent", "setup_intent"):
+                        nested = error.get(key)
+                        if isinstance(nested, dict):
+                            self._validate_plus_intent(nested)
+            self._validate_plus_payment_references(payload)
         self.raw["intent"] = payload
         if int(getattr(response, "status_code", 0) or 0) >= 400:
             self.last_error = _stripe_error(payload)
@@ -900,7 +1169,10 @@ class PlusHarProtocol:
         entitlement = payload.get("entitlement") if isinstance(payload.get("entitlement"), dict) else {}
         plan = str(payload.get("plan_type") or entitlement.get("subscription_plan") or "").lower()
         active = payload.get("is_active") is True or entitlement.get("has_active_subscription") is True
-        return plan in {"plus", "chatgptplusplan"} and active
+        if payload.get("is_active") is False or entitlement.get("has_active_subscription") is False:
+            active = False
+        return (plan in {"plus", "chatgptplusplan"} and active
+                and payload.get("is_delinquent") is not True and entitlement.get("is_delinquent") is not True)
 
     def _ack_checkout(self) -> bool:
         body = {"stripe_checkout_session_id": self.checkout_id,
@@ -920,11 +1192,26 @@ class PlusHarProtocol:
         intent_payload = self.raw.get("intent") if isinstance(self.raw.get("intent"), dict) else {}
         intent_status = str(intent_payload.get("status") or "")
         error = intent_payload.get("last_payment_error") if isinstance(intent_payload.get("last_payment_error"), dict) else {}
+        if not error and isinstance(intent_payload.get("last_setup_error"), dict):
+            error = intent_payload["last_setup_error"]
         if not error and isinstance(intent_payload.get("error"), dict):
             error = intent_payload["error"]
         pi_obj = error.get("payment_intent") if isinstance(error.get("payment_intent"), dict) else {}
+        if not pi_obj and isinstance(error.get("setup_intent"), dict):
+            pi_obj = error["setup_intent"]
         if pi_obj:
             intent_status = str(pi_obj.get("status") or intent_status)
+        if self.plan == "plus":
+            self._validate_plus_payment_references(intent_payload)
+        # HAR #332 reads the original checkout even after a verified decline.
+        # A failed or conflicting status read must not erase that Stripe result.
+        page: Dict[str, Any] = {}
+        if self.plan == "plus" or not (error or self.last_error):
+            try:
+                page = self._read_checkout()
+            except Exception:  # noqa: BLE001
+                page = {}
+        self.stage = "payment"
         if error:
             out.code = str(error.get("code") or "")
             out.decline_code = str(error.get("decline_code") or "")
@@ -954,16 +1241,26 @@ class PlusHarProtocol:
             out.state = "card_declined" if out.code or out.decline_code else "unknown"
             return out
 
-        page: Dict[str, Any] = {}
-        try:
-            page = self._read_checkout()
-        except Exception:  # noqa: BLE001
-            page = {}
-        self.stage = "payment"
         status = str(page.get("status") or "")
         payment_status = str(page.get("payment_status") or "")
         if (status == "complete" and payment_status in {"paid", "no_payment_required"}
                 and (payment_status != "no_payment_required" or self.amount_minor == 0)):
+            if self.plan == "plus" and self.intent_id:
+                settled = self.client.retrieve_stripe_intent(intent_id=self.intent_id,
+                    client_secret=self.intent_secret, publishable_key=self.publishable_key)
+                if not isinstance(settled, dict):
+                    settled = {}
+                self._validate_plus_intent(settled)
+                self.raw["intent"] = settled
+                intent_status = str(settled.get("status") or "")
+                if intent_status != "succeeded":
+                    self._operations["har_intent_status"] = intent_status
+                    if intent_status not in {"processing", "requires_capture"}:
+                        raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "结账完成标志与原付款 Intent 状态不一致")
+                    out.state = "pending"
+                    out.intent_status = intent_status
+                    out.message = "结账完成标志与原付款 Intent 状态尚未同时核实"
+                    return out
             if not self.read_only:
                 self._ack_checkout()
             if self._subscription_active():
@@ -981,9 +1278,9 @@ class PlusHarProtocol:
             out.message = "付款已确认，等待结账状态更新" if intent_status == "succeeded" else "原付款正在处理中"
             return out
         if intent_status in {"requires_payment_method", "canceled", "cancelled"}:
-            out.state = "card_declined"
+            out.state = "unknown" if intent_status == "requires_payment_method" else "card_declined"
             out.intent_status = intent_status
-            out.message = out.message or "Stripe 未完成本次付款"
+            out.message = out.message or "Stripe 未完成本次付款，请查询原付款结果"
             return out
         if intent_status == "requires_action":
             out.state = "challenge_required"
@@ -1025,16 +1322,20 @@ class PlusHarProtocol:
             return PaymentOutcome(**{key: terminal[key] for key in fields if key in terminal})
         if not self.checkout_url and not self.checkout_id:
             raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "缺少结账会话")
+        if self.plan == "plus":
+            self._check_plus_token_binding(required=False)
         self._prepare()
-        self._prelude()
-        self._sentinel("chatgpt_checkout")
+        if not self.read_only:
+            self._prelude()
+            self._sentinel("chatgpt_checkout")
 
         if not self.checkout_id:
-            self._create_checkout()
+            raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "原结账 ID 缺失，付款流程保留原订单")
         payload = self._read_checkout()
         # capture entries 41/42: the checkout page re-mints the chatgpt_checkout
         # sentinel right after reading the session, before Elements boots.
-        self._sentinel("chatgpt_checkout")
+        if not self.read_only:
+            self._sentinel("chatgpt_checkout")
         if str(payload.get("status") or "") == "complete":
             if not self.amount_verified:
                 self.amount_minor = self._total_minor(payload)
@@ -1045,11 +1346,9 @@ class PlusHarProtocol:
                 out.message = "原结账已完成，正在核对订阅"
             return out
         recovering_payment = har_recovery_stage(self._operations) == "payment" or bool(self.intent_id)
-        if not (recovering_payment and self.amount_verified):
+        if not ((recovering_payment or self.ctoken) and self.amount_verified):
             self.amount_minor = self._total_minor(payload)
             self.amount_verified = True
-        if self.expected_amount_minor is None:
-            self.expected_amount_minor = self.amount_minor
         logger.info("plus_har_checkout id=%s status=%s total=%s %s",
                     self.checkout_id, payload.get("status"), self.amount_minor, self.currency)
         if self.telemetry is not None:
@@ -1068,37 +1367,52 @@ class PlusHarProtocol:
             self.stage = "setup"
             return PaymentOutcome(state="unknown", message="原支付方式准备结果待核实，请继续查询原订单")
 
-        self._elements_session()
-        if self.mode != "off":
-            # SDK/iframe resources first, then the passive token, matching the
-            # capture's Elements -> hCaptcha -> events order.
-            self.telemetry.warm_assets()
-            self._radar_token()
-        self._flush(PHASE_ELEMENTS)
-        self._consumers_lookup("web_payment_element")
-        self._consumers_lookup("web_link_authentication_in_payment_element")
-        if self.mode != "off":
-            self.telemetry.register()
-        self._consumers_lookup("web_elements_controller")
-        self._flush(PHASE_CAPTCHA)
-        self._card_metadata()
-        self._flush(PHASE_CARD_ENTRY)
-
-        self._taxes()
-        self._flush(PHASE_TAXES)
         stopped = self._quote_guard()
         if stopped is not None:
             return stopped
-        if self.telemetry is not None:
-            # Events captured after the tax step carry the taxed amount.
-            self.telemetry.ctx.amount = self.amount_minor
-        self._elements_session()
-        self._update_tax_id()
-        self._flush(PHASE_TAX_ID)
+        if not self.ctoken:
+            self._elements_session()
+            if self.mode != "off":
+                self.telemetry.warm_assets()
+            self._flush(PHASE_ELEMENTS)
+            self._consumers_lookup("web_payment_element")
+            self._consumers_lookup("web_link_authentication_in_payment_element")
+            if self.mode != "off":
+                self.telemetry.register()
+            self._consumers_lookup("web_elements_controller")
+            self._flush(PHASE_CAPTCHA)
+            self._card_metadata()
+            self._flush(PHASE_CARD_ENTRY)
 
-        self.stage = "setup"
-        self._confirmation_token()
-        self._flush(PHASE_TOKEN)
+            self._taxes()
+            self._flush(PHASE_TAXES)
+            stopped = self._quote_guard()
+            if stopped is not None:
+                return stopped
+            page = self._update_tax_id()
+            self._flush(PHASE_TAX_ID)
+            stopped = self._quote_guard()
+            if stopped is not None:
+                return stopped
+            if page is None:
+                page = self._read_checkout()
+                self.amount_minor = self._total_minor(page)
+                self.amount_verified = True
+                stopped = self._quote_guard()
+                if stopped is not None:
+                    return stopped
+            if page.get("status") == "complete":
+                # The authoritative tax response may already show completion.
+                # Settle it read-only, without transmitting card data or an ACK.
+                self.raw["checkout"] = page
+                return self._read_only_settle()
+            # HAR #71 is reused by #280 when quote/configuration stay unchanged.
+            # Refresh only a changed configuration, keeping the same session.
+            if self._elements_quote != self._elements_quote_binding():
+                self._elements_session()
+            self.stage = "setup"
+            self._confirmation_token()
+            self._flush(PHASE_TOKEN)
         self.stage = "payment"
 
         self._sentinel("checkout_session_approval")
@@ -1130,15 +1444,11 @@ class PlusHarProtocol:
         return out
 
     def _quote_guard(self) -> Optional[PaymentOutcome]:
-        """税后金额高于用户确认值时暂停，等前端确认新报价再付。
-
-        HAR 里这是 UI 自动刷新金额后由人再点一次；纯协议没有这一步，所以这里
-        主动返回 pending/checkout，前端已经有 `quoteChanged` 分支接这个状态。
-        税后更低（优惠/免税）直接放行，按实际应付额收款。
-        """
-        if self.expected_amount_minor is None or self.amount_minor <= self.expected_amount_minor:
+        """Only an exact, verified quote may proceed to payment preparation."""
+        if self.amount_verified and self.expected_amount_minor == self.amount_minor:
             return None
-        self.stage = "checkout"
+        self.stage = har_recovery_stage(self._operations)
+        self._checkpoint()
         out = PaymentOutcome()
         out.state = "pending"
         out.message = "账单税费已更新，请确认当前应付金额后再提交付款"
@@ -1164,12 +1474,15 @@ class PlusHarProtocol:
             out.message = "原结账已完成" if out.state == "paid" else "付款已确认，等待订阅生效"
             return out
         if self.stage == "payment" and not self.intent_id and page.get("checkout_session_id") == self.checkout_id:
-            intent_id, secret, return_url = payment_intent_from_confirm(page)
-            if intent_id.startswith(("pi_", "seti_")) and secret.startswith(intent_id + "_secret_"):
-                self.intent_id, self.intent_secret = intent_id, secret
-                if return_url:
-                    self.confirm_return_url = return_url
-                self._checkpoint()
+            if self.plan == "plus":
+                self._recover_plus_intent(page)
+            else:
+                intent_id, secret, return_url = payment_intent_from_confirm(page)
+                if intent_id.startswith(("pi_", "seti_")) and secret.startswith(intent_id + "_secret_"):
+                    self.intent_id, self.intent_secret = intent_id, secret
+                    if return_url:
+                        self.confirm_return_url = return_url
+                    self._checkpoint()
         if self.intent_id and self.intent_secret:
             self.stage = "payment"
             try:
@@ -1182,6 +1495,8 @@ class PlusHarProtocol:
                 out.intent_status = self._operations.get("har_intent_status")
                 out.message = "原 Intent 状态暂未核实，请继续查询原订单"
                 return out
+            if self.plan == "plus":
+                self._validate_plus_intent(intent)
             self.raw["intent"] = intent
             state = str(intent.get("status") or "")
             out.intent_status = state or self._operations.get("har_intent_status")
@@ -1193,15 +1508,16 @@ class PlusHarProtocol:
             elif state == "requires_action":
                 out.state = "challenge_required"
                 out.message = "原付款仍需继续验证，请查询原订单状态"
-            elif state in {"requires_payment_method", "canceled", "cancelled"}:
-                out.state = "card_declined"
+            elif state in {"requires_payment_method", "requires_confirmation", "canceled", "cancelled"}:
                 error = _stripe_error(intent)
-                out.code, out.decline_code = error.get("code"), error.get("decline_code")
-                out.message = error.get("message") or "Stripe 未完成本次付款"
-            elif state == "requires_confirmation":
-                out.state = "pending"
-                out.resume_allowed = self._intent_resume_allowed(intent)
-                out.message = "原 Intent 等待确认，可继续原支付" if out.resume_allowed else "原 Intent 确认结果待核实，请继续查询"
+                if error or state in {"canceled", "cancelled"}:
+                    out.state = "card_declined"
+                    out.code, out.decline_code = error.get("code"), error.get("decline_code")
+                    out.message = error.get("message") or "Stripe 未完成本次付款"
+                else:
+                    out.resume_allowed = self._intent_resume_allowed(intent)
+                    out.state = "pending" if out.resume_allowed or state == "requires_confirmation" else "unknown"
+                    out.message = "原 Intent 等待首次确认，可继续原支付" if out.resume_allowed else "原 Intent 确认结果待核实，请继续查询"
             else:
                 out.message = "原 Intent 返回未核实状态，请继续查询原订单"
             return out
@@ -1211,7 +1527,9 @@ class PlusHarProtocol:
         elif self._operations.get("token_started"):
             self.stage = "setup"
             out.state = "pending" if self.ctoken else "unknown"
-            out.resume_allowed = bool(self.ctoken and self.amount_verified)
+            out.resume_allowed = bool(self.ctoken and self.amount_verified
+                and self.expected_amount_minor == self.amount_minor
+                and self._operations.get("plus_token_binding") == self._plus_payment_binding())
             out.message = "原确认令牌已准备，可继续原支付" if out.resume_allowed else "原支付方式准备结果待核实，请继续查询"
         else:
             out.state = "pending"
@@ -1219,10 +1537,22 @@ class PlusHarProtocol:
         return out
 
     def _intent_resume_allowed(self, intent: Dict[str, Any]) -> bool:
-        if (self._operations.get("stripe_confirmation_started") or not self.ctoken
+        stripe_started = self._operations.get("stripe_confirmation_started")
+        if (self._operations.get("har_write_tracking") != 1
+                or self._operations.get("token_started") is not True
+                or self._operations.get("app_confirmation_started") is not True
+                or (stripe_started is not None and stripe_started is not False)
+                or not self.ctoken.startswith("ctoken_")
+                or self._operations.get("confirmation_token") != self.ctoken
                 or not self.amount_verified or intent.get("id") != self.intent_id
-                or (self.expected_amount_minor is not None and self.amount_minor > self.expected_amount_minor)
-                or intent.get("status") != "requires_confirmation"):
+                or self.expected_amount_minor != self.amount_minor
+                or self._operations.get("plus_intent_bound") != self.intent_id
+                or self._operations.get("plus_token_binding") != self._plus_payment_binding()
+                or intent.get("status") not in {"requires_confirmation", "requires_payment_method"}
+                or any(intent.get(key) for key in ("error", "last_payment_error", "last_setup_error"))):
+            return False
+        if intent.get("status") == "requires_payment_method" and any(
+                intent.get(key) is not None for key in ("payment_method", "latest_charge", "latest_attempt")):
             return False
         if self.intent_id.startswith("pi_"):
             amount = intent.get("amount")
@@ -1295,9 +1625,34 @@ def run_har_context(
     `bind-and-pay-protocol` router already speaks, and keeps the device plus the
     Stripe ids in `context` so a follow-up status query uses the same device.
     """
+    team_binding = None
+    engine_type = PlusHarProtocol
+    if spec.get("plan") == "team" or context.get("plan") == "team":
+        from gss_core.team_har_protocol import TeamHarProtocol, bind_team_spec
+        try:
+            team_binding = bind_team_spec(context, spec)
+        except DomainError as exc:
+            return outcome("unknown", har_recovery_stage(context), redact_sensitive(exc.message)[:240], code=str(exc.code))
+        engine_type = TeamHarProtocol
     terminal = context.get("har_terminal_result")
     if isinstance(terminal, dict):
         return dict(terminal)
+    binding = context.get("plus_token_binding")
+    if team_binding is None and binding is not None:
+        # Reject changed inputs before account restoration or the final context
+        # update can replace the original currency/customer/quote.
+        identity = {"plan": str(spec.get("plan") or "plus"),
+            "checkout_id": str(context.get("checkout_id") or spec.get("checkout_id") or ""),
+            "publishable_key": str(spec.get("publishable_key") or ""),
+            "account_id": str(spec.get("account_id") or context.get("account_id") or ""),
+            "processor": str(spec.get("processor") or PlusHarProtocol._processor_from_url(
+                str(spec.get("checkout_url") or "")) or "openai_llc"),
+            "currency": str(spec.get("currency") or "USD").upper()}
+        if (not isinstance(binding, dict) or any(binding.get(key) != value for key, value in identity.items())
+                or (spec.get("checkout_id") and spec["checkout_id"] != binding.get("checkout_id"))
+                or any(context[key] != value for key, value in binding.items() if key in context)):
+            return outcome("unknown", har_recovery_stage(context), "Plus 原 CToken 的订单身份或报价发生变化",
+                code=str(ErrorCode.CHECKOUT_UPSTREAM_ERROR), intent_status=context.get("har_intent_status"))
     if (context.get("confirmation_token") or context.get("intent_id")) and context.get("har_write_tracking") != 1:
         # Earlier revisions did not persist dispatch boundaries. Missing proof
         # of an unsent operation is not permission to send the operation again.
@@ -1335,7 +1690,9 @@ def run_har_context(
         context["account_id"] = client.account_id
     currency = str(spec.get("currency") or "USD").upper()
     country = str(spec.get("country") or (billing or {}).get("country") or "US").upper()
-    engine = PlusHarProtocol(
+    engine = engine_type(
+        **({"team_terms": spec["team_terms"], "team_context": team_binding} if team_binding is not None else {}),
+        plan=str(spec.get("plan") or "plus"),
         client=client,
         session="",
         checkout_url=str(spec.get("checkout_url") or ""),
@@ -1366,7 +1723,8 @@ def run_har_context(
     if context.get("amount_minor") is not None:
         engine.amount_minor = int(context["amount_minor"])
         engine.amount_verified = True
-        engine.expected_amount_minor = engine.amount_minor
+        if team_binding is not None or isinstance(binding, dict):
+            engine.expected_amount_minor = engine.amount_minor
     if context.get("intent_return_url"):
         engine.confirm_return_url = str(context["intent_return_url"])
     confirmed_amount = spec.get("expected_amount")

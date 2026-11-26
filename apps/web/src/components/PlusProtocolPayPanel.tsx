@@ -17,6 +17,8 @@ import { checkoutTelemetryForOrder, type CheckoutTelemetryClient } from "../card
 
 interface Props {
   orderId: string;
+  plan?: "plus" | "team";
+  initialResult?: BindAndPayProtocolResult | null;
   country: string;
   sessionEmail?: string | null;
   amount?: string | null;
@@ -29,14 +31,14 @@ interface Props {
 }
 
 export function PlusProtocolPayPanel({
-  orderId, country, sessionEmail, amount, currency, quotationError, disabled = false,
+  orderId, plan = "plus", initialResult = null, country, sessionEmail, amount, currency, quotationError, disabled = false,
   submissionDisabled = false, onBusyChange, onDone,
 }: Props) {
   const [card, setCard] = useState<CardPayload>({ number: "", cvc: "", exp_month: "", exp_year: "" });
   const [billing, setBilling] = useState<BillingInput>({
     name: "", email: sessionEmail || "", line1: "", city: "", state: "", postal_code: "", country: country || "US",
   });
-  const [result, setResult] = useState<BindAndPayProtocolResult | null>(null);
+  const [result, setResult] = useState<BindAndPayProtocolResult | null>(initialResult);
   const [work, setWork] = useState<"submit" | "query" | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [needsQuery, setNeedsQuery] = useState(false);
@@ -90,6 +92,19 @@ export function PlusProtocolPayPanel({
   const fieldsDisabled = disabled || work !== null || submitted;
 
   function applyResult(out: BindAndPayProtocolResult) {
+    // Bind both plans' receipts before displaying state or permitting a continuation.
+    if (!out || typeof out.state !== "string" || !out.state || !["setup", "sync", "checkout", "payment"].includes(out.stage)) {
+      setNeedsQuery(true);
+      throw new Error("协议状态响应无效，请重新查询协议状态。");
+    }
+    if (!out.order || typeof out.order.status !== "string" || !out.order.status) {
+      setNeedsQuery(true);
+      throw new Error("协议状态缺少订单回执，请重新查询协议状态。");
+    }
+    if (out.order.id !== orderId || out.order.plan !== plan || out.order.checkout_flow !== "protocol") {
+      setNeedsQuery(true);
+      throw new Error(`返回的订单与当前 ${plan === "team" ? "Team" : "Plus"} 订单不符。`);
+    }
     telemetryRef.current?.associateAttempt(out.telemetry?.attempt_id);
     setResult(out);
     setNeedsQuery(false);
@@ -179,7 +194,7 @@ export function PlusProtocolPayPanel({
       <Paper withBorder p="lg" radius="md">
         <Group justify="space-between">
           <div>
-            <Text size="sm" fw={600}>Plus 协议支付</Text>
+            <Text size="sm" fw={600}>{plan === "team" ? "Team" : "Plus"} 协议支付</Text>
             <Text size="xs" c="dimmed">应付金额</Text>
             <Text fz={30} fw={700}>{price || "待取得报价"}</Text>
           </div>
@@ -187,7 +202,9 @@ export function PlusProtocolPayPanel({
         </Group>
         {quotationError && <Alert color="red" mt="sm">{quotationError}</Alert>}
       </Paper>
-      <Text size="sm">填写持卡人的卡片和真实账单，确认金额后提交。服务端沿用当前订单 checkout，依次核算税费、创建 confirmation_tokens、完成 ChatGPT confirm 与 PaymentIntent confirm，再通过 GET checkout 核对 complete / paid 并查询订阅。</Text>
+      <Text size="sm">{plan === "team"
+        ? "填写持卡人的卡片和真实账单，核对当前报价后提交。"
+        : "填写持卡人的卡片和真实账单，确认金额后提交。服务端沿用当前订单 checkout，依次核算税费、创建 confirmation_tokens、完成 ChatGPT confirm 与 PaymentIntent confirm，再通过 GET checkout 核对 complete / paid 并查询订阅。"}</Text>
       <Text size="xs" c="dimmed">每个订单沿用首次提交的同一份卡片和账单，修改资料请重新开始。付款确认后仍需等待订阅生效；结果待核实时仅查询状态，不重放付款请求。</Text>
       <Paper withBorder p="md" radius="md">
         <Stack gap="sm">

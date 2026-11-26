@@ -1,4 +1,4 @@
-import type { Order, TeamOrderInput } from "./client";
+import type { CheckoutFlow, Order, TeamOrderTerms } from "./client";
 import { teamDraftFromInput, teamOrderInput } from "../plans";
 
 export interface HistoryRecord {
@@ -16,9 +16,10 @@ const KEY = "gss.history.v1";
 const MAX = 50;
 const TEAM_ORDER_KEY = "gss.team.order-id";
 
-export type TeamOrderReference =
+export type TeamOrderReference = (
   | { id: string; key?: string; draft?: never }
-  | { id?: never; key: string; draft: TeamOrderInput };
+  | { id?: never; key: string; draft: TeamOrderTerms }
+) & { flow?: CheckoutFlow };
 
 let lastTeamReference: TeamOrderReference | null = null;
 let teamStorageState: "available" | "read-error" | "write-error" = "available";
@@ -33,9 +34,11 @@ function parseTeamOrderReference(raw: string | null): TeamOrderReference | null 
   try {
     const value = JSON.parse(raw);
     const key = typeof value?.key === "string" && value.key.trim() ? value.key : undefined;
-    if (typeof value?.id === "string" && value.id) return { id: value.id, key };
+    if (value?.flow != null && value.flow !== "protocol" && value.flow !== "connector") return null;
+    const flow = value?.flow as CheckoutFlow | undefined;
+    if (typeof value?.id === "string" && value.id) return { id: value.id, key, ...(flow ? { flow } : {}) };
     if (!key || value?.draft?.plan !== "team" || typeof value.draft.seat_quantity !== "number") return null;
-    return { key, draft: teamOrderInput(teamDraftFromInput(value.draft)) };
+    return { key, draft: teamOrderInput(teamDraftFromInput(value.draft)), ...(flow ? { flow } : {}) };
   } catch { return null; }
 }
 
@@ -52,9 +55,11 @@ export function readTeamOrderReference(): TeamOrderReference | null {
 }
 
 export function storeTeamOrderReference(ref: TeamOrderReference | null): boolean {
+  // Rebuild the whitelist even for runtime objects containing extra credential fields.
+  const flow = ref?.flow ? { flow: ref.flow } : {};
   const record = ref?.draft
-    ? { key: ref.key, draft: teamOrderInput(teamDraftFromInput(ref.draft)) }
-    : ref && { id: ref.id, key: ref.key };
+    ? { key: ref.key, draft: teamOrderInput(teamDraftFromInput(ref.draft)), ...flow }
+    : ref && { id: ref.id, key: ref.key, ...flow };
   lastTeamReference = record;
   try {
     if (record === null) sessionStorage.removeItem(TEAM_ORDER_KEY);

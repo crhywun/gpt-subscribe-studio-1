@@ -107,3 +107,100 @@ def test_har_api_definitive_rejection_is_a_cached_terminal_failure(flow):
     assert first["state"] == "request_rejected" and first["order"]["status"] == "failed"
     assert call(flow, "get") == call(flow) == first
     assert flow.scenario.writes() == {"token": 1, "app": 1, "intent": 0}
+
+
+@pytest.mark.parametrize("alias_first,payment_method_id", [(True, None), (False, None), (True, "   ")])
+def test_plus_payment_alias_shares_original_operation_and_status(flow, alias_first, payment_method_id):
+    if payment_method_id is not None:
+        flow.body["payment_method_id"] = payment_method_id
+    binding_path = flow.path
+    alias_path = f"/api/orders/{flow.oid}/pay-protocol"
+    flow.path = alias_path if alias_first else binding_path
+    first = call(flow)
+    assert (first["state"], first["stage"]) == ("pending", "payment")
+    context = vault.get(flow.oid).saved_card_context
+    binding = dict(context["plus_token_binding"])
+    for path in (binding_path, alias_path):
+        flow.path = path
+        for method in ("get", "post"):
+            out = call(flow, method)
+            assert out["intent_status"] == "succeeded"
+            assert out["order"]["status"] == "paying"
+            assert vault.get(flow.oid).saved_card_context is context
+            assert context["plus_token_binding"] == binding
+    assert flow.scenario.writes() == {"token": 1, "app": 1, "intent": 1}
+
+
+@pytest.mark.parametrize("changes", [
+    {"expected_amount": None}, {"expected_currency": None},
+    {"expected_amount": "1362"}, {"expected_amount": "1364"},
+    {"expected_currency": "USD"},
+])
+def test_plus_payment_alias_requires_current_confirmed_quote_before_context(flow, changes):
+    response = flow.api.post(f"/api/orders/{flow.oid}/pay-protocol", json={**flow.body, **changes})
+    assert response.status_code == 409, response.text
+    assert vault.get(flow.oid).saved_card_context is None
+    assert flow.scenario.writes() == {"token": 0, "app": 0, "intent": 0}
+
+
+@pytest.mark.parametrize("changes", [{"proxy": "http://fixture.invalid:8888"}, {"publishable_key": "pk_other"}])
+def test_plus_payment_alias_preserves_checkout_connection_and_key(flow, changes):
+    response = flow.api.post(f"/api/orders/{flow.oid}/pay-protocol", json={**flow.body, **changes})
+    assert response.status_code == 400, response.text
+    assert vault.get(flow.oid).saved_card_context is None
+    assert flow.scenario.writes() == {"token": 0, "app": 0, "intent": 0}
+
+
+@pytest.mark.parametrize("expected,minor", [(None, 1363), ("14.00", 1400)])
+def test_hosted_custom_har_entry_supplies_its_confirmed_quote(flow, monkeypatch, expected, minor):
+    from gss_api.routers import orders
+    from gss_core.stripe_protocol import PaymentOutcome
+
+    view = store.view(flow.oid)
+    view.checkout_flow = "hosted"
+    view.checkout_kind = "custom"
+    view.amount, view.currency = "13.63", "USD"
+    observed = []
+
+    class Probe:
+        def __init__(self, **kwargs):
+            assert kwargs["currency"] == "USD"
+        def pay_from_url(self):
+            observed.append(self.expected_amount_minor)
+            return PaymentOutcome(state="pending", message="fixture quote probe")
+        def close(self):
+            observed.append("closed")
+
+    monkeypatch.setattr(orders, "PlusHarProtocol", Probe)
+    response = flow.api.post(f"/api/orders/{flow.oid}/pay-protocol", json={
+        **flow.body, "expected_amount": expected, "expected_currency": "USD"})
+    assert response.status_code == 200, response.text
+    assert observed == [minor, "closed"]
+    assert flow.scenario.writes() == {"token": 0, "app": 0, "intent": 0}
+
+
+def test_captured_decline_shape_preserves_bank_error_without_optional_customer(flow, monkeypatch):
+    original = flow.scenario.stripe.post
+    flow.scenario.state.after_confirm = "requires_payment_method"
+
+    def declined(url, **kwargs):
+        response = original(url, **kwargs)
+        if url.endswith("/confirm"):
+            intent = dict(response.json())
+            intent.pop("customer", None)
+            intent["payment_method"] = None
+            error = {"type": "card_error", "code": "card_declined", "decline_code": "card_velocity_exceeded",
+                "message": "Fixture card balance or limit exceeded", "payment_method": {"id": "pm_fixture"}}
+            intent["last_payment_error"] = dict(error)
+            response.status_code = 402
+            response._payload = {"error": {**error, "payment_intent": intent}}
+        return response
+
+    monkeypatch.setattr(flow.scenario.stripe, "post", declined)
+    out = call(flow)
+    assert (out["state"], out["code"], out["decline_code"]) == (
+        "card_declined", "card_declined", "card_velocity_exceeded")
+    assert out["order"]["status"] == "failed"
+    flow.path = f"/api/orders/{flow.oid}/pay-protocol"
+    assert call(flow, "get") == call(flow) == out
+    assert flow.scenario.writes() == {"token": 1, "app": 1, "intent": 1}

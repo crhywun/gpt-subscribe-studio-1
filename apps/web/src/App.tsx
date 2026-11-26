@@ -24,7 +24,7 @@ export function App() {
         <div>
           <Title order={2}>gpt-subscribe-studio</Title>
           <Text size="sm" c="dimmed">
-            Plus 使用服务端协议支付，Team 在官方结账页完成付款。订单阶段和支付结果以服务端返回为准。
+            Plus 和 Team 使用服务端协议支付。订单阶段、付款结果与工作区开通状态以服务端核验为准。
           </Text>
         </div>
         <Group gap="xs">

@@ -1,6 +1,6 @@
 # 直卡协议 / gpt-subscribe-studio
 
-> Team 从普通下单页进入账单方的官方结账页，支持单席、月付和年付。应用按账单记录更新报价，按付款回执和目标工作区状态确认交付。[Team 接口与抓包核对](docs/team-billing.md) · [Plus 核对报告](docs/har-checkout-20261114-half.md)。下文保留历史流程与测量记录。
+> Team 默认使用会话建单和协议付款，支持逐单优惠码、单席、月付和年付。付款绑定本单报价、Intent 和新工作区；工作区核验成功后交付。显式 `checkout_flow: "connector"` 保留历史账单连接器。[Team 接口与抓包核对](docs/team-billing.md) · [Plus 核对报告](docs/har-checkout-20261114-half.md)。下文保留历史流程与测量记录。
 
 ---
 
@@ -28,53 +28,53 @@
 
 一套自托管的订阅开通工具。前端展示订单与付款状态，后端对接各套餐的结账服务。
 
-Team 由配置的账单连接器处理，Plus / Go / Pro 家族保留原有结账入口。
+Team 和 Plus 页面使用协议付款主入口。Team 新建单先提供登录会话；Go / Pro 家族保留原有后端结账代码，本次变更不代表这些档位已完成前端接入和付款验证。
 
 ### 链路（Team）
 
 ```
-输入工作区、地区、席位与周期 → 创建 Team 订单 → 在官方结账页完成后台验证与付款
-→ 核对该笔订单的结算回执 → 确认目标工作区已开通
+登录／导入会话 → 输入工作区、地区、席位、周期与可选优惠码 → 创建 Team 结账
+→ 确认报价并提交卡片与账单 → 协议确认原 Intent → 核验本单新工作区 → 交付
 ```
 
 ### 不做什么
 
 - **服务端不启动浏览器**。链路里没有任何 Chrome / Playwright / Puppeteer；
   Stripe 输入框模式用的是你自己浏览器里的 Stripe.js。
-- **不调用打码服务**。命中 hCaptcha `intent_confirmation_challenge` 时直接判定放弃本单。
+- **独立 passive 求解**：Plus 和 Team 复用 `GSS_LLM_SOLVER_URL` 指定的服务。Intent 返回 `requires_action` 时记录验证状态，并从原单查询。
 - **不落库卡号**。卡号只在单次请求的内存里使用，不写日志、不入库。
 
 ---
 
 ## 支持的档位
 
-六个档位分成两族，**结账类型不同，支付链路也完全不同**。
+领域模型包含六个档位；当前页面提供 Plus 与 Team。下表区分当前主入口和历史后端入口。
 
 | 档位 | 代码 | 挂牌价 | 结账类型 | 会话 id | 支付入口 |
 |---|---|---|---|---|---|
-| Plus | `plus` | $20 / 月 | custom | `oaics_` / `cs_live_` | **`/pay-protocol` 纯协议** |
-| Go | `go` | $8 / 月 | custom | `oaics_` / `cs_live_` | **`/pay-protocol` 纯协议** |
-| Pro Lite | `pro_lite` | $100 / 月 | custom | `oaics_` / `cs_live_` | **`/pay-protocol` 纯协议** |
-| Pro | `pro` | $200 / 月 | custom | `oaics_` / `cs_live_` | **`/pay-protocol` 纯协议** |
-| Pro Max | `pro_max` | $500 / 月 | custom | `oaics_` / `cs_live_` | **`/pay-protocol` 纯协议** |
-| Team | `team` | 以账单回执为准 | custom / hosted | 由账单连接器分配 | 官方结账页付款，`/verify` 查单 |
+| Plus | `plus` | $20 / 月 | custom | `oaics_` | `/bind-and-pay-protocol` |
+| Go | `go` | $8 / 月 | custom | 以上游为准 | 历史 `/pay-protocol`，本次未验证 |
+| Pro Lite | `pro_lite` | $100 / 月 | custom | 以上游为准 | 历史 `/pay-protocol`，本次未验证 |
+| Pro | `pro` | $200 / 月 | custom | 以上游为准 | 历史 `/pay-protocol`，本次未验证 |
+| Pro Max | `pro_max` | $500 / 月 | custom | 以上游为准 | 历史 `/pay-protocol`，本次未验证 |
+| Team | `team` | 以本单报价为准 | custom | 抓包与默认协议为 `oaics_` | `/bind-and-pay-protocol`，`/pay-protocol` 兼容转发 |
 
 ### Plus 家族（custom checkout）
 
 - 结账地址是 `https://chatgpt.com/checkout/…`，会话 id 前缀 `oaics_`
-- **没有** `publishable_key`
+- HAR 引擎从本单结账响应读取 `publishable_key`
 - 支付要分两步：先向 ChatGPT 的 `/payments/checkout/confirm` 提交确认，
   拿到 PaymentIntent 后再向 Stripe 确认这个 intent
-- 确认需要一个 confirmation token（`ctoken_`），由 Stripe Elements 在浏览器端产出
+- 确认需要 `confirmation_token`（`ctoken_`）；当前协议主入口在服务端提交卡片与 passive token 生成它
 
-### Team 旧版流程记录（Stripe Custom Checkout）
+### Team 原生协议（Custom Checkout）
 
-- 结账地址是 `https://chatgpt.com/checkout/openai_llc/cs_live_…`，会话 id 前缀 `cs_live_`
-- 有 `publishable_key`，创建请求使用 `checkout_ui_mode: "custom"`、`entry_point: "team_workspace_purchase_modal"`
-- 创建后读取 OpenAI checkout context，并通过 `payments/checkout/update` 固化席位与周期
-- 支付走 Stripe Custom Checkout：`init → tax_region → elements → confirm → taxes → approve → verify_challenge → poll`
-- 成功后访问 `/payments/success-team`，等待 `business_workspace_provisioning`，切换 Team workspace token，再读取 `/backend-api/subscriptions`
-- 历史 `pay.openai.com/c/pay/…` hosted 长链只作为兼容路径保留
+- 创建请求使用 `checkout_ui_mode: "custom"`、`entry_point: "team_workspace_purchase_modal"`
+- 读取本单上下文，通过 `payments/checkout/update` 核对席位、周期和原优惠码
+- 复用 HAR 引擎：Elements、税费、`confirmation_tokens`、商户确认、原 Intent 确认
+- 付款后只核验本单返回地址绑定的新工作区，账号已有 Plus 或旧 Team 不作为交付依据
+- 查询保持只读，重试保持原单和原金融操作标记
+- 历史账单连接器由 `checkout_flow: "connector"` 显式选择
 
 ### 两者在参数上的差异
 
@@ -84,7 +84,7 @@ Team 由配置的账单连接器处理，Plus / Go / Pro 家族保留原有结�
 | 席位数量 | 不涉及 | 默认 5，可填 1–999，结账时以本单报价的席位范围为准 |
 | 月付 / 年付 | 固定 | 可选 |
 | 工作空间名 | 不涉及 | 必填，最多 100 个字符 |
-| 优惠码 | 取决于 `GSS_ENABLE_PROMO` | 由官方结账页确认，订单摘要显示本单适用的优惠 |
+| 优惠码 | 取决于 `GSS_ENABLE_PROMO` | 逐单选填，原码贯穿建单与更新，金额取本单最终报价 |
 
 ### 支持的国家 / 地区（25 个）
 
@@ -96,7 +96,7 @@ US PH CL EG JP GB TR BR MX IN ID VN TH MY SG KR AU CA DE NL PL AR SA AE ZA
 
 ### 实现状态
 
-Team 通过 `/api/orders` 建单，付款在账单方的页面完成。`/api/orders/{id}/verify` 读取服务端账单并核对工作区是否开通。Plus 家族继续使用现有协议支付入口。
+Team 通过 `/api/orders` 原生建单、`/bind-and-pay-protocol` 付款和查询。`/verify` 对协议 Team 只读取原结果。当前以离线 HTTP 模拟响应、API 和浏览器场景验证实现；真实账号付款与新工作区验收仍单独进行。原生订单与会话金库保存在服务进程内存，响应中断可查询恢复；跨进程和重启恢复尚未接入共享存储。
 
 Plus 家族的会话 id 有两种形态，两种都支持：
 
@@ -164,7 +164,7 @@ API 层通过二选一的字段区分：
 
 ## 协议链路
 
-以下记录来自历史 Team 托管结账。当前接入使用[商户账单和工作区核对接口](docs/team-billing.md)。
+以下记录来自历史 Team 托管结账。当前原生协议入口和历史连接器见 [Team 接口](docs/team-billing.md)。
 
 ### 默认模式（与批量脚本一致）
 
@@ -336,7 +336,8 @@ pnpm --dir apps/web dev
 | `GSS_WEB_DIR` / `GSS_LOGIN_FILE` | 前端产物与登录页路径 |
 | `GSS_USE_FAKE` | 离线 Fake 模式（不发真实请求） |
 | `GSS_ENABLE_PROMO` | 是否开放 promo 计费模式，默认关闭 |
-| `GSS_TEAM_BILLING_URL` | 实现 [Team 订单接口](docs/team-billing.md) 的商户连接器地址 |
+| `GSS_CHECKOUT_REQUIRE_FRESH_SESSION` | Plus 和 Team 原生建单前的会话检查。`true` 表示仅在刷新成功后向上游提交结账。默认 `false`，刷新失败时沿用原会话。 |
+| `GSS_TEAM_BILLING_URL` | 历史 `checkout_flow: "connector"` 的 [Team 接口](docs/team-billing.md)；原生协议付款不依赖此配置 |
 | `GSS_TEAM_BILLING_TOKEN` | 该连接器签发的服务端 Bearer 令牌 |
 | `GSS_CAPTCHA_API_KEY` | 打码服务密钥；纯协议路径不使用，留空即可 |
 | `GSS_PLUS_ENGINE` | `har`（默认，本地 2026-11-14 Plus HAR 契约）/ `legacy`（旧链路） |
@@ -348,7 +349,7 @@ pnpm --dir apps/web dev
 | `GSS_DEVICE_STORE` | 按账号持久化的设备库，默认 `$GSS_DATA_DIR/device_store.json` |
 | `GSS_SOLVER_PROXY` | 求解器专用出口（HTTP 桥），留空则用订单代理 |
 | `GSS_PROXY_SID` | 钉住某个 sticky 会话（调试 / 让求解器与支付同 IP） |
-| `GSS_LLM_SOLVER_URL` | hCaptcha passive 求解器地址，产出 `P1_…` radar token |
+| `GSS_LLM_SOLVER_URL` | Plus、Team 共用的独立 passive hCaptcha 求解服务，调用 `/solve` 获取 token |
 
 `STRIPE_PUBLISHABLE_KEY` 只给旧引擎（`GSS_PLUS_ENGINE=legacy`）用；HAR 引擎从结账页里读 publishable key，代码里不再存任何 key。
 
@@ -372,17 +373,19 @@ pnpm --dir apps/web dev
 |---|---|---|
 | `POST` | `/api/orders` | 建单（plan / billing_country / session / 席位） |
 | `GET` | `/api/orders/{id}` | 查单，含 `session_email`、金额、结账会话 |
+| `GET` | `/api/orders/attempt` | 凭 `Idempotency-Key` 找回进程内原协议订单 |
 | `POST` | `/api/orders/{id}/bind-and-pay-protocol` | **协议支付主路径**：卡内联 + 指纹 + 遥测 + intent confirm |
 | `GET` | `/api/orders/{id}/bind-and-pay-protocol` | 查询协议支付当前状态（不重复提交） |
 | `POST` | `/api/orders/{id}/saved-card/prepare` | 输入框模式：建 SetupIntent 拿 client_secret |
 | `GET` | `/api/orders/{id}/saved-card` | 查已保存的 `pm_` |
 | `POST` | `/api/orders/{id}/saved-card/refresh-checkout` | 换了 pm_ 后刷新结账会话 |
-| `POST` | `/api/orders/{id}/pay-protocol` | 兼容入口，`oaics_` 自动转 HAR 引擎 |
+| `POST` | `/api/orders/{id}/pay-protocol` | 兼容入口；原生 Team 转入同一 bind-and-pay 引擎 |
+| `GET` | `/api/orders/{id}/pay-protocol` | 协议结果只读查询 |
 | `POST` | `/api/orders/{id}/pay` | 编排管线支付 |
 | `POST` | `/api/orders/{id}/verify` | 查询订阅是否生效 |
 | `GET` | `/api/events/orders/{id}/stream` | SSE 实时状态 |
 | `GET` | `/api/team-billing` | 查看 Team 账单连接器的配置状态 |
-| `GET` | `/api/team-billing/order` | 凭原建单 `Idempotency-Key` 找回 Team 订单 |
+| `GET` | `/api/team-billing/order` | 凭原键找回历史 connector Team 订单 |
 | `POST` | `/api/promo/eligibility` | promo 资格查询 |
 | `GET` | `/api/settings/proxies` | 出口网关配置 |
 | `POST` | `/api/settings/proxies/parse` | 解析代理串 |

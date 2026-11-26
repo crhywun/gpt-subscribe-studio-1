@@ -4,20 +4,27 @@ from __future__ import annotations
 
 import asyncio
 import httpx
+import hashlib
+import hmac
 import json
 import logging
 import re
 import time
 from decimal import Decimal
+from secrets import token_bytes
+from weakref import WeakValueDictionary
 from typing import Annotated, Any, Optional
 
-from fastapi import APIRouter, Header, HTTPException, Response, status
+from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Response, status
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from gss_contracts import (
     AccountSource,
     BillingMode,
     CardSource,
+    CheckoutResult,
     Job,
     Mode,
     ModeValidationError,
@@ -42,6 +49,7 @@ from gss_core.session_token import (
 )
 from gss_core.vault import OrderSecrets, vault
 from gss_core.saved_cards import verification_session
+from gss_core.saved_card_protocol import _minor
 from gss_orchestrator.pipeline import apply_payment_result, assert_deliverable
 
 from ..runtime import build_pipeline
@@ -56,12 +64,24 @@ from ..schemas import (
     SubscriptionOut,
 )
 from ..store import store
-from ..team_orders import create_team_order, lookup_team_attempt, restore_team_order, verify_team_order
+from ..team_orders import (
+    _require_key as require_team_key,
+    create_team_order, lookup_team_attempt, restore_team_order, verify_team_order, team_order_terms,
+)
 from .events import notify_order_update
 
 router = APIRouter(prefix="/api", tags=["orders"])
 logger = logging.getLogger("gss.orders")
 _order_locks: dict[str, asyncio.Lock] = {}
+_creation_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+_request_identity_key = token_bytes(32)
+
+
+def _team_request_identity(payload: OrderCreateRequest) -> str:
+    # Bind retries without retaining a second copy of account credentials in the order store.
+    value = ("login:" + payload.session_login_id if payload.session_login_id
+             else "session:" + str(payload.session or "").strip())
+    return hmac.new(_request_identity_key, value.encode(), hashlib.sha256).hexdigest()
 
 
 def _assert_saved_card_resolved(secrets: OrderSecrets) -> None:
@@ -110,6 +130,7 @@ def _to_out(order: Order) -> OrderOut:
     except Exception:
         session_email = ""
 
+    team_terms = view.team_requested_terms
     return OrderOut(
         id=order.id,
         status=str(order.status),
@@ -132,7 +153,9 @@ def _to_out(order: Order) -> OrderOut:
         next_action=view.next_action,
         subscription=subscription,
         checkout_kind=view.checkout_kind,
+        checkout_flow=view.checkout_flow,
         team_quote=view.team_quote,
+        team_promo_requested=bool(team_terms.promo_code) if team_terms is not None else None,
         seat_quantity=view.seat_quantity,
         workspace_name=view.workspace_name,
         promo_code=view.promo_code,
@@ -215,6 +238,17 @@ async def get_team_attempt(
     return _to_out(order)
 
 
+@router.get("/orders/attempt", response_model=OrderOut)
+async def get_protocol_attempt(
+    idempotency_key: Annotated[Optional[str], Header(alias="Idempotency-Key")] = None,
+) -> OrderOut:
+    key = require_team_key(idempotency_key)
+    order = store.find_by_idempotency(key)
+    if order is None or store.view(order.id).checkout_flow != "protocol":
+        raise HTTPException(404, "原协议订单尚未找到")
+    return _to_out(order)
+
+
 @router.post(
     "/orders",
     status_code=status.HTTP_201_CREATED,
@@ -226,12 +260,30 @@ async def create_order(
     idempotency_key: Annotated[Optional[str], Header(alias="Idempotency-Key")] = None,
 ) -> OrderOut:
     if payload.plan == Plan.TEAM.value:
-        return _to_out(await create_team_order(payload, idempotency_key))
+        idempotency_key = require_team_key(idempotency_key)
+    if idempotency_key:
+        async with _creation_locks.setdefault(idempotency_key, asyncio.Lock()):
+            if payload.plan == Plan.TEAM.value and payload.checkout_flow == "connector":
+                return _to_out(await create_team_order(payload, idempotency_key))
+            return await _create_session_order(payload, idempotency_key)
+    return await _create_session_order(payload, idempotency_key)
+
+
+async def _create_session_order(payload: OrderCreateRequest, idempotency_key: str | None) -> OrderOut:
+    terms = team_order_terms(payload) if payload.plan == Plan.TEAM.value else None
+    if terms is not None and payload.session_login_id and payload.session:
+        raise HTTPException(400, "Team 建单请提交 session 或 session_login_id 其中一项")
+    identity = _team_request_identity(payload) if terms is not None else None
     existing = store.find_by_idempotency(idempotency_key)
     if existing is not None:
-        if existing.plan is Plan.TEAM:
-            raise HTTPException(409, "此幂等键已用于 Team 订单")
+        view = store.view(existing.id)
+        if existing.plan is Plan.TEAM or terms is not None:
+            if (existing.plan is not Plan.TEAM or terms is None or view.checkout_flow != "protocol"
+                    or view.team_requested_terms != terms or view.team_request_identity != identity):
+                raise HTTPException(409, "此幂等键已绑定另一笔订单、会话或 Team 套餐明细")
         return _to_out(existing)
+    if payload.checkout_flow != "protocol":
+        raise HTTPException(400, "此套餐使用协议结账")
 
     try:
         plan = Plan(payload.plan)
@@ -313,11 +365,11 @@ async def create_order(
     if not bundle.access_token:
         raise _error(status.HTTP_401_UNAUTHORIZED, ErrorCode.INVALID_SESSION, "JSON 中没有 accessToken")
 
-    seats = 5
-    workspace = str(payload.workspace_name or "").strip()
-    promo_code = str(payload.promo_code or "").strip()
+    seats = terms.seat_quantity if terms is not None else 5
+    workspace = terms.workspace_name if terms is not None else str(payload.workspace_name or "").strip()
+    promo_code = (terms.promo_code or "") if terms is not None else str(payload.promo_code or "").strip()
     promo_campaign_id = str(payload.promo_campaign_id or "").strip()
-    interval = "year" if str(payload.price_interval or "").lower() == "year" else "month"
+    interval = terms.price_interval if terms is not None else ("year" if str(payload.price_interval or "").lower() == "year" else "month")
 
     order = Order(
         idempotency_key=idempotency_key or "",
@@ -327,6 +379,12 @@ async def create_order(
         status=OrderStatus.CREATED,
     )
     store.create_order(order, idempotency_key)
+    view = store.view(order.id)
+    view.checkout_flow = "protocol"
+    if terms is not None:
+        view.team_requested_terms = terms
+        view.team_request_identity = identity
+        view.workspace_name, view.seat_quantity, view.price_interval = workspace, seats, interval
     store.add_job(Job(order_id=order.id, stage="checkout"))
     # 指纹 profile：与建单 client 用同一个 device_id 推导，保证全程一致
     try:
@@ -344,7 +402,7 @@ async def create_order(
         checkout, exit_proxy = await _create_checkout_with_retry(
             pipeline,
             proxy=exit_proxy or "",
-            max_proxy_attempts=1 if login_session is not None else 3,
+            max_proxy_attempts=1 if login_session is not None or terms is not None else 3,
             session=raw_session,
             plan=plan,
             billing_country=country,
@@ -356,7 +414,8 @@ async def create_order(
             price_interval=interval,
         )
     except DomainError as exc:
-        store.update_status(order.id, OrderStatus.REJECTED)
+        target = OrderStatus.UNKNOWN if terms is not None and exc.detail.get("checkout_submitted") is True else OrderStatus.REJECTED
+        store.update_status(order.id, target)
         store.view(order.id).last_error = exc.message
         logger.info(
             "checkout_failed id=%s plan=%s country=%s error=%s",
@@ -365,39 +424,29 @@ async def create_order(
             country,
             exc.message,
         )
+        if target is OrderStatus.UNKNOWN:
+            recovery = getattr(exc, "checkout_recovery", None)
+            if isinstance(recovery, CheckoutResult) and recovery.team_context:
+                recovery.team_context["quote_recovery_pending"] = True
+                _store_checkout(order, recovery, exit_proxy)
+            checkout_id = exc.detail.get("checkout_session_id")
+            if isinstance(checkout_id, str) and checkout_id.startswith("oaics_"):
+                store.view(order.id).checkout_session_id = checkout_id
+            raise _error(502, exc.code, exc.message)
         raise _from_domain(exc)
+    except (Exception, asyncio.CancelledError) as exc:
+        if terms is not None:
+            # A worker may already have submitted checkout. Preserve this attempt; no POST replay.
+            store.update_status(order.id, OrderStatus.UNKNOWN)
+            view.last_error = "Team 建单响应中断，请查询本次订单；原建单请求保持原记录"
+            if not isinstance(exc, asyncio.CancelledError):
+                raise _error(502, ErrorCode.CHECKOUT_UPSTREAM_ERROR, view.last_error) from None
+        raise
 
-    # 建单最终生效的出口：重试可能换过 SID，支付必须复用
-    _s = vault.get(order.id)
-    if _s is not None:
-        _s.proxy = exit_proxy or ""
-        refreshed_session = getattr(checkout, "refreshed_session", None)
-        if refreshed_session:
-            _s.session = refreshed_session
-        vault.put(order.id, _s)
-
+    _store_checkout(order, checkout, exit_proxy)
     view = store.view(order.id)
-    view.checkout_url = checkout.checkout_url
-    view.checkout_session_id = checkout.checkout_session_id
-    view.publishable_key = checkout.publishable_key
-    view.customer_session_client_secret = checkout.customer_session_client_secret
-    view.billing = dict(checkout.billing or {})
-    view.amount = str(checkout.amount) if checkout.amount is not None else None
-    view.currency = checkout.currency
-    view.checkout_kind = checkout.checkout_kind or "custom"
-    view.confirm_return_url = checkout.confirm_return_url or None
-    view.promo_code = promo_code or None
+    view.promo_code = (promo_code or None) if terms is None else None
     view.promo_campaign_id = promo_campaign_id or None
-    order.amount = checkout.amount
-    secrets = vault.get(order.id)
-    if secrets is not None:
-        secrets.checkout_session_id = checkout.checkout_session_id or ""
-        secrets.publishable_key = checkout.publishable_key or ""
-        secrets.billing = dict(checkout.billing or {})
-        effective_proxy = getattr(checkout, "effective_proxy", None)
-        if effective_proxy is not None:
-            secrets.proxy = effective_proxy
-        vault.put(order.id, secrets)
     store.update_status(order.id, OrderStatus.PENDING_CHECKOUT)
     store.update_status(order.id, OrderStatus.AWAITING_PAYMENT)
     logger.info(
@@ -414,6 +463,32 @@ async def create_order(
     if payload.payment_method_token:
         return await pay_order(order.id, OrderPayRequest(payment_method_token=payload.payment_method_token))
     return _to_out(store.get_order(order.id))  # type: ignore[arg-type]
+
+
+def _store_checkout(order: Order, checkout: CheckoutResult, fallback_proxy: str | None) -> None:
+    """Keep native checkout evidence, including a recoverable quote interruption."""
+    view = store.view(order.id)
+    view.checkout_url = checkout.checkout_url
+    view.checkout_session_id = checkout.checkout_session_id
+    view.publishable_key = checkout.publishable_key
+    view.customer_session_client_secret = checkout.customer_session_client_secret
+    view.billing = dict(checkout.billing or {})
+    view.amount = str(checkout.amount) if checkout.amount is not None else None
+    view.currency = checkout.currency
+    view.checkout_kind = checkout.checkout_kind or "custom"
+    view.confirm_return_url = checkout.confirm_return_url or None
+    order.amount = checkout.amount
+    secrets = vault.get(order.id)
+    if secrets is not None:
+        secrets.checkout_session_id = checkout.checkout_session_id or ""
+        secrets.publishable_key = checkout.publishable_key or ""
+        secrets.account_id = checkout.account_id or secrets.account_id
+        secrets.team_context = checkout.team_context
+        secrets.billing = dict(checkout.billing or {})
+        secrets.proxy = checkout.effective_proxy if checkout.effective_proxy is not None else fallback_proxy or ""
+        if checkout.refreshed_session:
+            secrets.session = checkout.refreshed_session
+        vault.put(order.id, secrets)
 
 
 async def _mark_delivered(order_id: str) -> None:
@@ -445,7 +520,9 @@ async def _pay_order(order_id: str, payload: OrderPayRequest) -> OrderOut:
     if order is None:
         raise _error(status.HTTP_404_NOT_FOUND, ErrorCode.COMPLIANCE_BLOCKED, "订单不存在")
     if order.plan is Plan.TEAM:
-        raise HTTPException(409, "请在该 Team 订单的官方结账页付款")
+        message = ("请使用本单协议付款入口 bind-and-pay-protocol" if store.view(order_id).checkout_flow == "protocol"
+                   else "请查询此 Team 账单连接器订单")
+        raise HTTPException(409, message)
     if order.status in {OrderStatus.DELIVERED, OrderStatus.ACTIVE}:
         return _to_out(order)
     if order.status is not OrderStatus.AWAITING_PAYMENT:
@@ -550,6 +627,10 @@ async def _verify_order(order_id: str, paid: bool = False) -> OrderOut:
     if order is None:
         raise _error(404, ErrorCode.COMPLIANCE_BLOCKED, "订单不存在")
     if order.plan is Plan.TEAM:
+        if store.view(order_id).checkout_flow == "protocol":
+            from .protocol_cards import protocol_status
+            result = await protocol_status(order_id)
+            return result["order"]
         return _to_out(await verify_team_order(order))
     if order.status in {OrderStatus.ACTIVE, OrderStatus.DELIVERED}:
         return _to_out(order)
@@ -663,6 +744,8 @@ class ProtocolPayRequest(BaseModel):
     proxy: Optional[str] = Field(default=None, max_length=300)
     publishable_key: Optional[str] = Field(default=None, max_length=120)
     steps: ProtocolStepsIn = ProtocolStepsIn()
+    expected_amount: Optional[str] = Field(default=None, min_length=1, max_length=40)
+    expected_currency: Optional[str] = Field(default=None, min_length=3, max_length=3)
 
 
 def resolve_protocol_payment_method(payload: "ProtocolPayRequest") -> str:
@@ -697,9 +780,34 @@ class ProtocolPayOut(BaseModel):
     responses={400: {"model": ErrorOut}, 404: {"model": ErrorOut},
                409: {"model": ErrorOut}, 502: {"model": ErrorOut}},
 )
-async def pay_order_protocol(order_id: str, payload: ProtocolPayRequest) -> ProtocolPayOut:
+async def pay_order_protocol(order_id: str, payload: ProtocolPayRequest, background_tasks: BackgroundTasks) -> ProtocolPayOut | Response:
+    order = store.get_order(order_id)
+    shared_protocol = order is not None and (order.plan is Plan.TEAM or (
+        order.plan is Plan.PLUS and store.view(order_id).checkout_flow == "protocol"
+        and payload.card is not None and not (payload.payment_method_id or "").strip()))
+    if shared_protocol:
+        if store.view(order_id).checkout_flow != "protocol":
+            raise HTTPException(409, "请查询此 Team 账单连接器订单")
+        from .protocol_cards import BindProtocolRequest, bind_and_pay_protocol
+        if payload.card is None or (payload.payment_method_id or "").strip():
+            raise HTTPException(400, "协议付款需要 card 与 billing")
+        if payload.proxy or payload.publishable_key:
+            raise HTTPException(400, "协议付款复用原订单的连接和结账公钥")
+        if payload.expected_amount is None or not payload.expected_currency:
+            raise HTTPException(409, "请确认本单当前金额和币种后提交付款")
+        result = await bind_and_pay_protocol(order_id, BindProtocolRequest(
+            card=payload.card, billing=payload.billing,
+            expected_amount=payload.expected_amount, expected_currency=payload.expected_currency,
+        ), background_tasks)
+        return JSONResponse(content=jsonable_encoder(result))
     async with _order_locks.setdefault(order_id, asyncio.Lock()):
         return await _pay_order_protocol(order_id, payload)
+
+
+@router.get("/orders/{order_id}/pay-protocol")
+async def get_pay_protocol_status(order_id: str) -> dict:
+    from .protocol_cards import get_bind_protocol_status
+    return await get_bind_protocol_status(order_id)
 
 
 async def _pay_order_protocol(order_id: str, payload: ProtocolPayRequest) -> ProtocolPayOut:
@@ -710,7 +818,9 @@ async def _pay_order_protocol(order_id: str, payload: ProtocolPayRequest) -> Pro
     if order is None:
         raise _error(status.HTTP_404_NOT_FOUND, ErrorCode.COMPLIANCE_BLOCKED, "订单不存在")
     if order.plan is Plan.TEAM:
-        raise HTTPException(409, "请在该 Team 订单的官方结账页付款")
+        message = ("请使用本单协议付款入口 bind-and-pay-protocol" if store.view(order_id).checkout_flow == "protocol"
+                   else "请查询此 Team 账单连接器订单")
+        raise HTTPException(409, message)
     if order.status is not OrderStatus.AWAITING_PAYMENT:
         raise HTTPException(409, "支付已提交，请查询订单状态，不要重复确认")
 
@@ -754,9 +864,15 @@ async def _pay_order_protocol(order_id: str, payload: ProtocolPayRequest) -> Pro
         or bool(re.search(r"oaics_[A-Za-z0-9]+", checkout_url))
     )
 
+    har_checkout_id = str(getattr(view, "checkout_session_id", "") or "")
+    use_har = is_custom_checkout and not pm_id and not har_checkout_id.startswith("cs_")
+    confirmed_amount = payload.expected_amount if payload.expected_amount is not None else view.amount
+    if use_har and (confirmed_amount is None or (payload.expected_currency
+            and payload.expected_currency.upper() != currency.upper())):
+        raise HTTPException(409, "请确认本单当前金额和币种后提交付款")
+
     def _run() -> PaymentOutcome:
-        har_checkout_id = str(getattr(view, "checkout_session_id", "") or "")
-        if is_custom_checkout and not pm_id and not har_checkout_id.startswith("cs_"):
+        if use_har:
             # 协议模式：2026-10-29 HAR 逐请求复刻（指纹 + 遥测，设备每次随机）
             hp = PlusHarProtocol(
                 session=session_raw, checkout_url=checkout_url,
@@ -772,6 +888,7 @@ async def _pay_order_protocol(order_id: str, payload: ProtocolPayRequest) -> Pro
                 confirm_return_url=getattr(view, "confirm_return_url", "") or "",
             )
             try:
+                hp.expected_amount_minor = _minor(confirmed_amount, currency)
                 return hp.pay_from_url()
             finally:
                 hp.close()

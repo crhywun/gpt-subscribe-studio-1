@@ -62,6 +62,7 @@ class FakeApp:
     def __init__(self):
         self.calls = []
         self.page_status = "open"
+        self.amount_minor = 1363
 
     def request(self, method, url, **kwargs):
         route = url.split("chatgpt.com", 1)[-1]
@@ -76,16 +77,16 @@ class FakeApp:
                                        f"stripe_session_id={CHECKOUT_ID}&processor_entity={PROCESSOR}&plan_type=plus"),
                 "status": self.page_status,
                 "payment_status": "paid" if self.page_status == "complete" else "unpaid",
-                "checkout_state": {"currency": "jpy", "total": {"total": {"minorUnitsAmount": 1499}}},
+                "checkout_state": {"currency": "jpy", "total": {"total": {"minorUnitsAmount": self.amount_minor}}},
             })
         if route == "/backend-api/payments/checkout/taxes":
+            self.amount_minor = 1363
             return FakeResponse({"checkout_session": {
                 "checkout_session_id": CHECKOUT_ID,
                 "publishable_key": "pk_live_fixture",
                 "checkout_state": {"currency": "jpy", "total": {"total": {"minorUnitsAmount": 1363}}},
             }})
         if route == "/backend-api/payments/checkout/confirm":
-            self.page_status = "complete"
             return FakeResponse({
                 "status": "success",
                 "type": "payment_intent",
@@ -99,9 +100,11 @@ class FakeApp:
 
 
 class FakeStripe:
-    def __init__(self):
+    def __init__(self, app=None):
         self.calls = []
         self.forms = {}
+        self.app = app
+        self.intent_status = "requires_payment_method"
 
     def get(self, url, **kwargs):
         route = url.split("stripe.com", 1)[-1]
@@ -122,7 +125,13 @@ class FakeStripe:
         if route == "/v1/confirmation_tokens":
             return FakeResponse({"id": "ctoken_fixture", "payment_method_preview": {"id": "pm_fixture"}})
         if "/confirm" in route:
-            return FakeResponse({"id": "pi_fixture", "status": "succeeded"})
+            self.intent_status = "succeeded"
+            if self.app is not None:
+                self.app.page_status = "complete"
+            return FakeResponse({"id": "pi_fixture", "status": self.intent_status,
+                "object": "payment_intent", "client_secret": "pi_fixture_secret_fixture",
+                "amount": self.app.amount_minor if self.app is not None else 1363,
+                "currency": "jpy", "customer": "cus_fixture", "payment_method": "pm_fixture"})
         return FakeResponse({})
 
 
@@ -151,12 +160,15 @@ class Harness(PlusHarProtocol):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.app = FakeApp()
-        self.stripe = FakeStripe()
+        self.stripe = FakeStripe(self.app)
         self.sentinel_flows = []
         self.order = []
 
     def _prepare(self):
         self.client = StubClient()
+        self.client.retrieve_stripe_intent = lambda **kwargs: {
+            "id": "pi_fixture", "status": self.stripe.intent_status,
+            "amount": self.app.amount_minor, "currency": "jpy", "customer": "cus_fixture"}
         self.telemetry = FakeTelemetry(SimpleNamespace(amount=0, customer_id="", hcaptcha_token=""))
         self.order.append(("prepare",))
 
@@ -198,7 +210,9 @@ def build_harness(**overrides):
         telemetry="full",
     )
     params.update(overrides)
-    return Harness(**params)
+    engine = Harness(**params)
+    engine.expected_amount_minor = 1363
+    return engine
 
 
 def test_flow_order_matches_capture():
@@ -393,6 +407,9 @@ def test_ctoken_card_decline_maps_to_card_declined():
     engine = build_harness()
     engine._prepare()
     engine._radar_token = lambda: ""  # type: ignore[assignment]
+    engine.amount_minor = engine.expected_amount_minor
+    engine.amount_verified = True
+    engine.customer_id = "cus_fixture"
 
     class DecliningStripe:
         def post(self, url, **kwargs):
@@ -446,20 +463,24 @@ def test_quote_guard_pauses_when_tax_raises_total():
     assert "税费" in (out.message or "")
 
 
-def test_quote_guard_allows_equal_or_lower_total():
+def test_quote_guard_requires_an_exact_verified_total():
     h = build_harness()
     h.expected_amount_minor = 3000
     h.amount_minor = 2891
-    assert h._quote_guard() is None
+    h.amount_verified = True
+    assert h._quote_guard().state == "pending"
     h.amount_minor = 3000
     assert h._quote_guard() is None
+    h.amount_verified = False
+    assert h._quote_guard().state == "pending"
 
 
-def test_quote_guard_skipped_without_expected():
+def test_quote_guard_pauses_without_expected():
     h = build_harness()
     h.expected_amount_minor = None
     h.amount_minor = 9999
-    assert h._quote_guard() is None
+    h.amount_verified = True
+    assert h._quote_guard().state == "pending"
 
 
 def test_zero_confirmed_quote_pauses_before_a_nonzero_charge():

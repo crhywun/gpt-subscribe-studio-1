@@ -1,6 +1,14 @@
 import "./checkout-telemetry.test";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
+import { build } from "esbuild";
 import { MantineProvider } from "@mantine/core";
 import { renderToStaticMarkup } from "react-dom/server";
 
@@ -73,7 +81,10 @@ test("order configuration exposes protocol payment only", () => {
   const html = renderToStaticMarkup(<MantineProvider><OrderNew onRecord={() => {}} /></MantineProvider>);
   assert.ok(!html.includes("支付方式"));
   assert.ok(!html.includes("Stripe 输入框"));
-  assert.ok(html.includes("协议模式：沿用当前订单 checkout"));
+  assert.ok(html.includes("协议模式：沿用当前 Session 与订单 checkout"));
+  assert.ok(html.includes("核对已确认报价"));
+  assert.ok(html.includes("SetupIntent confirm"));
+  for (const marker of ["随机生成一套设备", "m.stripe.com/6", "r.stripe.com/b"]) assert.ok(!html.includes(marker), marker);
   assert.ok(html.includes("confirmation_tokens"));
   assert.ok(html.includes("ChatGPT confirm"));
   assert.ok(html.includes("PaymentIntent confirm"));
@@ -273,4 +284,21 @@ test("explicit integration rejection stays distinct from unknown and blocks paym
   assert.equal(protocolStateLabel("unknown"), "unknown");
   assert.equal(protocolPostReady({ state: "integration_error", stage: "setup" }), false);
   assert.equal(protocolPostReady({ state: "request_rejected", stage: "setup" }), false);
+});
+
+const chrome = [process.env.CHROME_BIN, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/chromium", "/usr/bin/google-chrome"].find((path) => path && existsSync(path));
+test("browser resumes the original Plus payment, reconfirms quotes and rejects mismatched receipts before display", {
+  skip: chrome ? false : "Set CHROME_BIN to a local Chromium binary",
+}, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "protocol-bind-test-"));
+  try {
+    await build({ absWorkingDir: __dirname, entryPoints: ["tests/protocol-bind.browser.tsx"],
+      bundle: true, format: "iife", jsx: "automatic", outfile: join(directory, "fixture.js"), define: { "process.env.NODE_ENV": '"development"' } });
+    const page = join(directory, "index.html");
+    await writeFile(page, '<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src file:; style-src \'unsafe-inline\'; connect-src \'none\'"><title>pending</title><div id="app"></div><script src="fixture.js"></script>');
+    const { stdout } = await promisify(execFile)(chrome!, ["--headless", "--disable-gpu", "--no-first-run", "--disable-extensions", "--disable-sync", "--disable-background-networking", "--disable-component-update", `--user-data-dir=${join(directory, "profile")}`, "--virtual-time-budget=10000", "--dump-dom", pathToFileURL(page).href], { timeout: 45000, maxBuffer: 2_000_000 });
+    assert.equal(stdout.match(/<title>(.*?)<\/title>/s)?.[1], "protocol-bind-pass");
+  } finally {
+    await rm(directory, { force: true, recursive: true });
+  }
 });

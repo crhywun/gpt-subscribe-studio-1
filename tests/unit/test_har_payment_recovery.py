@@ -43,10 +43,13 @@ class RecoveryScenario:
                 scenario.intent_reads.append(kwargs["intent_id"])
                 if scenario.state.query_error:
                     return {}
-                return {"id": scenario.state.id_override or scenario.intent_id,
-                    "status": scenario.state.intent_status,
-                    "amount": scenario.minor if scenario.state.amount_override is None else scenario.state.amount_override,
-                    "currency": scenario.state.currency_override or "jpy"}
+                payload = {"id": scenario.state.id_override or scenario.intent_id,
+                    "status": scenario.state.intent_status, "client_secret": scenario.secret,
+                    "object": "setup_intent" if setup else "payment_intent", "customer": "cus_fixture"}
+                if not setup:
+                    payload.update(amount=scenario.minor if scenario.state.amount_override is None else scenario.state.amount_override,
+                        currency=scenario.state.currency_override or "jpy")
+                return payload
             def subscription_payload(self):
                 return {"plan_type": "plus", "is_active": scenario.state.active,
                     "entitlement": {"has_active_subscription": scenario.state.active}}
@@ -90,7 +93,14 @@ class RecoveryScenario:
                 assert self.context.get("stripe_confirmation_started"), "persist marker before intent dispatch"
                 self.state.intent_status = self.state.after_confirm
                 self.state.complete = not self.state.delayed and self.state.intent_status == "succeeded"
-                response._payload.update(id=self.intent_id, status=self.state.intent_status)
+                response._payload.update(id=self.intent_id, status=self.state.intent_status,
+                    client_secret=self.secret, object="setup_intent" if setup else "payment_intent",
+                    customer="cus_fixture", payment_method="pm_fixture")
+                if setup:
+                    response._payload.pop("amount", None)
+                    response._payload.pop("currency", None)
+                else:
+                    response._payload.update(amount=self.minor, currency="jpy")
                 if self.state.fail_at == "intent":
                     raise TimeoutError("fixture intent confirmation response lost")
             return response
@@ -124,7 +134,8 @@ class RecoveryScenario:
 
 @pytest.mark.parametrize("status,expected", [("succeeded", "pending"), ("processing", "pending"),
     ("requires_capture", "pending"), ("requires_action", "challenge_required"),
-    ("requires_payment_method", "card_declined"), ("canceled", "card_declined")])
+    # A bare requires_payment_method status has no issuer-decline evidence.
+    ("requires_payment_method", "unknown"), ("canceled", "card_declined")])
 def test_query_keeps_payment_stage_and_upstream_intent_status(monkeypatch, status, expected):
     flow = RecoveryScenario(monkeypatch)
     flow.context.update(app_confirmation_started=True, stripe_confirmation_started=True,

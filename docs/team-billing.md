@@ -1,8 +1,53 @@
 # Team 结账协议
 
-从下单页选择 Team，填写工作区名称、席位数、计费周期和账单地区。席位默认 5，表单接受 1–999，实际可购范围以该笔账单为准。打开账单方签发的结账链接付款后，回到原标签页查询工作区开通结果。订单摘要显示账单方最新的应付金额、币种和已确认的优惠条款。
+Team 下单页默认使用本项目的协议付款：登录或导入会话，填写工作区、地区、席位和周期，选填优惠码，建单后确认金额并填写卡片和账单地址。席位默认 5，输入范围 1–999，实际可购范围由本单结账报价核验。付款复用建单时的账号、连接与设备信息，使用同一个结账会话完成确认。导入会话缺少指纹字段时，服务端把建单实际使用的浏览器身份和地区默认值写入私有会话快照，后续付款与求解继续沿用。
 
-## 应用接口
+## 原生协议接口
+
+| 操作 | HTTP | 行为 |
+| --- | --- | --- |
+| 创建订单 | `POST /api/orders` | `plan: "team"`、`checkout_flow: "protocol"`，携带会话和 Team 条款 |
+| 原键查单 | `GET /api/orders/attempt` | 请求头携带原 `Idempotency-Key`，仅查进程内原订单 |
+| 读取订单 | `GET /api/orders/{id}` | 返回上次订单快照 |
+| 提交付款 | `POST /api/orders/{id}/bind-and-pay-protocol` | `card`、`billing`、`expected_amount`、`expected_currency` |
+| 读取付款结果 | `GET /api/orders/{id}/bind-and-pay-protocol` | 只读核对原结账、Intent 与工作区 |
+| 兼容付款入口 | `POST /api/orders/{id}/pay-protocol` | Team 转入同一协议流程，参数和金额确认要求相同 |
+| 兼容状态入口 | `GET /api/orders/{id}/pay-protocol`、`POST /api/orders/{id}/verify` | Team 协议订单只读核对，`paid=true` 不代表开通证据 |
+
+建单示例：
+
+```json
+{
+  "plan": "team",
+  "checkout_flow": "protocol",
+  "session": "[导入的会话 JSON 字符串]",
+  "workspace_name": "设计组",
+  "seat_quantity": 1,
+  "price_interval": "month",
+  "billing_country": "US",
+  "promo_code": "[本单优惠码]"
+}
+```
+
+登录方式使用 `session_login_id` 代替 `session`。直接建单省略 `promo_code`。优惠码在创建和更新结账时保持一致，优惠被拒绝时保留失败结果，不切换成正价订单。应付金额来自本单最终报价；税费、席位、周期和币种在提交前复核。API 返回 `checkout_flow: "protocol"` 与 `team_promo_requested`，不回显优惠码或会话。
+
+原生 Team 不依赖 `GSS_TEAM_BILLING_URL`。passive hCaptcha 复用 Plus 的独立求解服务 `GSS_LLM_SOLVER_URL`，服务请求为 `/solve`，沿用订单的设备信息和代理。`GSS_SOLVER_PROXY` 可指定该出口的 HTTP 桥。`GSS_CHECKOUT_REQUIRE_FRESH_SESSION=true` 对 Team 和 Plus 建单生效。
+
+### 付款与工作区核验
+
+当前捕获的 Team custom 链路使用 `oaics_` 内部结账会话：`checkout` → `checkout/update` → 税费与 Elements → `confirmation_tokens` → `checkout/confirm` → 原 Intent 的 `confirm`。已提交的金融请求保留单次操作标记，超时后读取原状态，查询请求不再次确认付款。需要继续原流程时由用户明确提交，仍绑定原订单。
+
+交付要求本单结账和 Intent 的标识、金额、币种匹配，并且建单返回地址绑定的新 Team 工作区已经激活。账号已有 Plus 或旧 Team 权益不构成本单交付依据。付款成功而工作区尚未生效时保持等待；发卡行要求进一步验证时返回 `challenge_required`；未知响应保持 `unknown`。
+
+### 中断恢复与凭证
+
+Team 的幂等键同时绑定付款流程、原会话和 Team 条款。浏览器仅在当前标签页保存无凭证的业务参数、键或订单号；会话、登录凭证、PAN 和 CVC 不写入浏览器恢复记录。创建响应丢失后先调用 `/api/orders/attempt`；找到订单后先读取协议状态再显示支付操作。已确认付款的订单不重新提交。建单超时会保留本地原尝试，同键不创建第二笔。已收到并验证结账身份、随后更新或税费响应中断时，服务端保留原结账和会话；查询原报价、席位与周期一致后再开放付款。尚未取得结账身份的超时记录保持未知状态。
+
+原生订单和会话金库当前位于单个服务进程的内存；响应丢失恢复适用于该进程仍存活的情形。进程重启后原生订单与付款操作标记不能从账单连接器恢复。多 worker 或跨重启恢复仍需共享订单存储；部署时保持单进程处理这条原生流程。
+
+下文记录显式 `checkout_flow: "connector"` 的历史账单连接器契约。它保留独立的账单方查询与恢复机制，不是新建 Team 页面的默认付款流程。
+
+## 历史连接器应用接口
 
 | 操作 | HTTP | 返回 |
 | --- | --- | --- |
@@ -12,10 +57,10 @@
 | 查看上次结果 | `GET /api/orders/{id}` | 本地订单快照，携带原幂等键可在服务重启后找回原订单 |
 | 向账单方核对 | `POST /api/orders/{id}/verify` | 当前订单的最新状态 |
 
-建单使用 `Idempotency-Key` 请求头。相同业务尝试复用同一键，修改工作区、地区、席位或周期后使用新键。Team 请求体示例
+建单使用 `Idempotency-Key` 请求头。相同业务尝试复用同一键，修改工作区、地区、席位、周期或优惠码后使用新键。直接建单省略 `promo_code`，使用优惠码建单时传入该笔的码。Team 请求体示例
 
 ```json
-{"plan":"team","workspace_name":"设计组","seat_quantity":6,"price_interval":"year","billing_country":"US"}
+{"plan":"team","checkout_flow":"connector","workspace_name":"设计组","seat_quantity":6,"price_interval":"year","billing_country":"US"}
 ```
 
 ## 服务端与账单方的契约
@@ -23,6 +68,8 @@
 `GSS_TEAM_BILLING_URL` 指向账单连接器的 HTTPS 订单集合地址。`GSS_TEAM_BILLING_TOKEN` 是账单方签发给本应用的服务端令牌。账单方须实现下列接口，能为目标工作区创建结账、读取结算结果并核验开通状态。OpenAI 的自助购买流程见 [ChatGPT Business 注册说明](https://help.openai.com/en/articles/8980713-sign-up-for-chatgpt-business)。
 
 应用通过 `PUT {GSS_TEAM_BILLING_URL}/{order_id}` 申请结账。请求使用 Bearer 令牌，并以 `order_id` 作为 `Idempotency-Key`。请求体包含 `plan: "team"` 和 `terms`。连接器持久保存商户订单号、原始条款、账单方结账编号和对应的工作区。重复请求返回同一笔结账，同一编号收到不同条款时返回 `409`。查询使用同一 URL 的 `GET`。这组接口由商户连接器实现。
+
+使用优惠码时，`terms.promo_code` 包含去除首尾空格后的原始码，最长 200 字符。连接器核验优惠码，并在建单和查询回执的 `terms` 中保留同一个值。拒绝优惠码时返回 `422`，本应用提示失败。应用的订单响应以 `team_promo_requested` 标明建单方式，实际减免以账单回执的报价为准。
 
 两个请求均返回该商户订单的快照。以下为示例响应，`amount` 以币种主单位表示。
 
@@ -66,7 +113,7 @@
 
 同一笔交易还记录了 hCaptcha 验证通过。Stripe 签发了 `confirmation_token`，本单的付款确认引用了它。应用从 PaymentIntent 或账单方的结算回执核对付款结果。
 
-本项目的 `GSS_TEAM_BILLING_TOKEN` 用于服务端访问账单连接器。当前 Team 接入把结账过程中的验证交给官方页面。用户在那里等待后台验证，按页面提示付款，再回到订单页查询结果。
+本项目的 `GSS_TEAM_BILLING_TOKEN` 用于服务端访问账单连接器。显式 connector 模式把结账过程中的验证交给官方页面；用户在那里付款，再回到订单页查询结果。默认 protocol 模式使用上文的服务端确认与独立求解服务。
 
 ### 订单流转
 
@@ -80,7 +127,7 @@
 
 核对失败时保留上次订单状态。订单号、条款、结账编号或已绑定工作区不一致的回执返回 `502`。连接器暂不可用时返回 `503`。
 
-## 中断后找回订单
+## 历史连接器中断后找回订单
 
 发送建单请求前，浏览器在当前标签页保存本次业务参数和幂等键。首次响应丢失后刷新页面，浏览器调用 `GET /api/team-billing/order` 查找原订单。查到时恢复订单，`404` 时恢复表单，由用户使用原键重试。网络错误保留原尝试，稍后可以再次查询。拿到订单号后，标签页只保留订单号和原键。
 

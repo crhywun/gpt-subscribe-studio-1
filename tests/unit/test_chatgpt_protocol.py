@@ -573,11 +573,36 @@ def test_chatgpt_http_500_is_mapped() -> None:
 
 def test_team_seats_and_hosted_url() -> None:
     assert clamp_team_seats(8) == 8
-    with pytest.raises(ValueError, match="最少 2"):
-        clamp_team_seats(1)
+    assert clamp_team_seats(1) == 1
+    with pytest.raises(ValueError, match="1 至 999"):
+        clamp_team_seats(0)
     assert stripe_checkout_id("https://checkout.stripe.com/c/pay/cs_live_abc123") == "cs_live_abc123"
     url = hosted_checkout_url("", "cs_live_abc123")
     assert url.startswith("https://pay.openai.com/c/pay/cs_live_abc123#")
+
+
+class _TeamHttp(_FakeHttp):
+    """Synthetic complete producer object; no historical credentials."""
+    def __init__(self):
+        super().__init__("")
+        self.payload.update(checkout_session_id="oaics_teamfixture", plan_name="chatgptteamplan",
+            checkout_ui_mode="custom", billing_details={"country": "JP", "currency": "JPY"},
+            business_checkout_context={"workspace_name": "Desk", "existing_workspace_id": None},
+            confirm_return_url="https://chatgpt.com/payments/success-team?stripe_session_id=oaics_teamfixture&account_id=workspace_fixture&processor_entity=openai_llc",
+            checkout_state={"id": "oaics_teamfixture", "currency": "jpy",
+                "lineItems": [{"quantity": 8, "seatType": "default", "lineRole": "recurring", "recurring": {"interval": "month"}}],
+                "total": {"total": {"minorUnitsAmount": 10000}}})
+
+    def get(self, url, **kwargs):
+        if ACCOUNTS_CHECK_PATH in url:
+            return _FakeResponse(payload={"accounts": {"acct-sentinel": {"account": {"account_id": "acct-sentinel"}}}})
+        return super().get(url, **kwargs)
+
+    def post(self, url, **kwargs):
+        response = super().post(url, **kwargs)
+        if url.endswith(("/checkout/update", "/checkout/taxes")):
+            return _FakeResponse(payload={"success": True, "checkout_session": self.payload})
+        return response
 
 
 def test_create_checkout_maps_team_seats_and_promo(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -592,7 +617,7 @@ def test_create_checkout_maps_team_seats_and_promo(monkeypatch: pytest.MonkeyPat
         },
     )
     client = ChatGPTClient.from_raw_session(_jwt("acct-sentinel"))
-    client._http = _FakeHttp("")
+    client._http = _TeamHttp()
     created = client.create_checkout(
         plan="team",
         country="JP",
@@ -615,7 +640,7 @@ def test_create_checkout_maps_team_seats_and_promo(monkeypatch: pytest.MonkeyPat
     assert body["billing_details"]["currency"] == "JPY"
     assert created.checkout_kind == "custom"
     assert created.publishable_key == "pk_test_liveish"
-    assert "chatgpt.com/checkout/openai_llc/cs_test_1" in created.checkout_url
+    assert "chatgpt.com/checkout/openai_llc/oaics_teamfixture" in created.checkout_url
     update = next(x for x in client._http.posts if "/backend-api/payments/checkout/update" in x["url"])
     assert update["json"]["seat_quantity"] == 8
     assert update["json"]["seat_quantities"] == [
@@ -650,7 +675,9 @@ def _mint_stub(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_create_checkout_team_requires_publishable_key(monkeypatch: pytest.MonkeyPatch) -> None:
     _mint_stub(monkeypatch)
     client = ChatGPTClient.from_raw_session(_jwt("acct-nopk"))
-    client._http = _NoKeyBootstrapHttp("", payload={"checkout_session_id": "cs_test_1"})
+    monkeypatch.setattr(client, "team_accounts_payload", lambda: {
+        "accounts": {"acct-nopk": {"account": {"account_id": "acct-nopk"}}}})
+    client._http = _NoKeyBootstrapHttp("", payload={"checkout_session_id": "oaics_teamfixture"})
     with pytest.raises(DomainError, match="Stripe 公钥"):
         client.create_checkout(plan="team", country="US")
 

@@ -53,6 +53,43 @@ def test_unusual_activity_rotation_returns_actual_used_proxy(monkeypatch):
     assert result.effective_proxy == calls[-1] == "http://new1.invalid:3010"
 
 
+def test_partial_checkout_recovery_keeps_actual_proxy_and_private_session(monkeypatch):
+    setup(monkeypatch)
+    monkeypatch.setattr("gss_checkout.adapter._probe_stripe_proxy", lambda *a, **kw: True)
+    partial = created()
+    partial.amount = None
+    partial.team_context = {"workspace_id": "workspace_fixture", "quote": {"currency": "USD"}}
+    partial.account_id = "purchaser_fixture"
+    partial.refreshed_session = "fixture-refreshed-private"
+    def create(req, proxy):
+        exc = DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Fixture quote lost", {"checkout_submitted": True})
+        exc.checkout_recovery = partial
+        raise exc
+    adapter = UpstreamCheckoutAdapter()
+    monkeypatch.setattr(adapter, "_create", create)
+    with pytest.raises(DomainError) as info:
+        asyncio.run(adapter.create_checkout(request()))
+    recovered = info.value.checkout_recovery
+    assert recovered.amount is None and recovered.effective_proxy == "http://fixture.invalid:3010"
+    assert recovered.account_id == "purchaser_fixture" and recovered.team_context == partial.team_context
+    assert recovered.refreshed_session == partial.refreshed_session
+    assert partial.refreshed_session not in repr(recovered) and partial.refreshed_session not in str(info.value.detail)
+
+
+def test_post_creation_error_does_not_rotate_or_repeat_checkout(monkeypatch):
+    setup(monkeypatch)
+    monkeypatch.setattr("gss_checkout.adapter._probe_stripe_proxy", lambda *a, **kw: True)
+    calls = []
+    def create(req, proxy):
+        calls.append(proxy)
+        raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "异常流量：更新结账响应中断", {"checkout_submitted": True})
+    adapter = UpstreamCheckoutAdapter()
+    monkeypatch.setattr(adapter, "_create", create)
+    with pytest.raises(DomainError):
+        asyncio.run(adapter.create_checkout(request()))
+    assert calls == ["http://fixture.invalid:3010"]
+
+
 def test_all_failed_proxies_do_not_create_checkout_or_fallback_to_direct(monkeypatch):
     setup(monkeypatch)
     seen = []
@@ -61,6 +98,24 @@ def test_all_failed_proxies_do_not_create_checkout_or_fallback_to_direct(monkeyp
     with pytest.raises(DomainError, match="未创建结账/未付款"):
         asyncio.run(adapter.create_checkout(request()))
     assert seen == ["http://fixture.invalid:3010", "http://new1.invalid:3010", "http://new2.invalid:3010"]
+
+
+def test_no_proxy_configuration_preflights_direct_route(monkeypatch):
+    setup(monkeypatch)
+    monkeypatch.setattr("gss_checkout.adapter.session_proxy", lambda *a: None)
+    monkeypatch.setattr("gss_checkout.adapter.configured_proxy", lambda *a: None)
+    checks = []
+    monkeypatch.setattr("gss_checkout.adapter._probe_stripe_proxy", lambda proxy, **kw: checks.append(proxy) or True)
+    adapter = UpstreamCheckoutAdapter()
+    fixture = created()
+    fixture.account_id = "purchaser_fixture"
+    fixture.team_context = {"workspace_id": "workspace_fixture"}
+    monkeypatch.setattr(adapter, "_create", lambda req, proxy: fixture)
+    req = CheckoutRequest(session="fixture", plan=Plan.TEAM, billing_country="US", billing_mode=BillingMode.STANDARD)
+    result = asyncio.run(adapter.create_checkout(req))
+    assert checks == [None] and result.effective_proxy is None
+    assert result.account_id == "purchaser_fixture"
+    assert result.team_context == {"workspace_id": "workspace_fixture"}
 
 
 def test_plus_path_does_not_add_team_preflight(monkeypatch):

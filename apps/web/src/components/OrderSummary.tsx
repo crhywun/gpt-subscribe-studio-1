@@ -53,6 +53,7 @@ export function OrderSummary({ plan, country, order, teamDraft }: Props) {
         <Row label="套餐" value={planLabel(order?.plan ?? plan)} />
         <Row label={plan === "team" ? "账单国家/地区" : "地区"} value={selectedCountry ? regionLabel(selectedCountry) : "未选择"} muted={!selectedCountry} />
         {plan === "team" && <>
+          {order?.session_email && <Row label="账户邮箱" value={order.session_email} />}
           <Row label="工作区名称" value={team?.workspace_name?.trim() || "—"} />
           <Row label="席位数" value={String(team?.seat_quantity || "—")} />
           <Row label="计费周期" value={interval === "month" ? "月付" : interval === "year" ? "年付" : "—"} />
@@ -77,7 +78,9 @@ export function OrderSummary({ plan, country, order, teamDraft }: Props) {
             </Text>
           ) : (
             <Text size="sm" c="dimmed" ta="right">
-              {plan === "team" ? "以官方结账页报价为准" : order ? "未从结账拿到金额" : "创建结账后显示"}
+              {plan === "team"
+                 ? order ? order.checkout_flow === "protocol" ? "尚未取得报价" : "以官方结账页报价为准" : "创建订单后显示实时报价"
+                 : order ? "未从结账拿到金额" : "创建结账后显示"}
             </Text>
           )}
         </Group>

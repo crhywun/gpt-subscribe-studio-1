@@ -9,8 +9,8 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 
 from gss_checkout.team_billing import (
-    BillingConflict, BillingOrderMissing, BillingUnavailable, InvalidReceipt,
-    TeamBilling, TeamReceipt, TeamTerms,
+    BillingConflict, BillingOrderMissing, BillingPromoRejected, BillingUnavailable,
+    InvalidReceipt, TeamBilling, TeamReceipt, TeamTerms,
 )
 from gss_contracts import Order, OrderStatus, Plan, SubscriptionInfo
 
@@ -132,30 +132,41 @@ async def _apply(order: Order, receipt: TeamReceipt, *, initial_view: OrderView 
     return order
 
 
-async def create_team_order(payload: OrderCreateRequest, key: str | None) -> Order:
-    key = _require_key(key)
-    if payload.payment_method_token or payload.promo_code or payload.promo_campaign_id or payload.mode != ModeIn():
-        raise HTTPException(400, "请在 Team 官方结账页选择付款方式和可用优惠")
+def team_order_terms(payload: OrderCreateRequest) -> TeamTerms:
+    if payload.payment_method_token or payload.promo_campaign_id or payload.mode != ModeIn():
+        raise HTTPException(400, "Team 建单只接受订单参数和显式优惠码")
     try:
-        terms = TeamTerms(workspace_name=payload.workspace_name,
-                          seat_quantity=payload.seat_quantity if payload.seat_quantity is not None else 5,
-                          price_interval=payload.price_interval, billing_country=payload.billing_country)
+        terms = TeamTerms(
+            workspace_name=payload.workspace_name,
+            seat_quantity=payload.seat_quantity if payload.seat_quantity is not None else 5,
+            price_interval=payload.price_interval,
+            billing_country=payload.billing_country,
+            promo_code=payload.promo_code.strip() or None,
+        )
     except ValidationError as exc:
         field = exc.errors(include_input=False)[0]["loc"][0]
         raise HTTPException(422, f"Team 订单字段无效：{field}") from None
+    return terms
 
+
+async def create_team_order(payload: OrderCreateRequest, key: str | None) -> Order:
+    key = _require_key(key)
+    terms = team_order_terms(payload)
     # Stable across worker restarts. The connector must also bind the initial terms to this ID.
     order_id = _merchant_order_id(key)
     async with _create_locks.setdefault(order_id, asyncio.Lock()):
         existing = store.find_by_idempotency(key)
         if existing is not None:
-            if existing.plan is not Plan.TEAM or _terms(existing, store.view(existing.id)) != terms:
+            if (existing.plan is not Plan.TEAM or store.view(existing.id).checkout_flow == "protocol"
+                    or _terms(existing, store.view(existing.id)) != terms):
                 raise HTTPException(409, "此幂等键已用于另一笔订单或不同的 Team 套餐明细")
             return existing
         try:
             receipt = await _provider().checkout(order_id, terms)
         except BillingConflict:
             raise HTTPException(409, "账单服务已将此订单号绑定到不同的套餐明细") from None
+        except BillingPromoRejected:
+            raise HTTPException(422, "账单服务未接受此优惠码") from None
         except InvalidReceipt:
             raise HTTPException(502, "Team 建单回执缺少有效的结账信息") from None
         except BillingUnavailable:
@@ -171,7 +182,7 @@ async def _store_first_receipt(order_id: str, key: str, terms: TeamTerms, receip
         billing_country=terms.billing_country, status=OrderStatus.PENDING_CHECKOUT,
     )
     view = OrderView(
-        checkout_kind=receipt.checkout_kind or "hosted", workspace_name=terms.workspace_name,
+        checkout_kind=receipt.checkout_kind or "hosted", checkout_flow="connector", workspace_name=terms.workspace_name,
         team_requested_terms=terms, seat_quantity=terms.seat_quantity, price_interval=terms.price_interval,
     )
     return await _apply(order, receipt, initial_view=view)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Iterable, List, Optional
@@ -47,8 +48,7 @@ def _probe_stripe_proxy(proxy: Optional[str], *, timeout: float = _STRIPE_PROXY_
 
 def _team_proxy_candidates(proxy: Optional[str]) -> Iterable[Optional[str]]:
     """返回原 SID 加最多两个新 SID，避免重复。"""
-    if proxy:
-        yield proxy
+    yield proxy
     current = proxy or ""
     for _ in range(2):
         rotated = rotate_proxy_sid(current)
@@ -92,6 +92,9 @@ class UpstreamCheckoutAdapter(CheckoutAdapterBase):
     """用客户 session 向 ChatGPT 创建结账会话，并取出 Stripe 公钥。"""
 
     timeout: int = 120
+    require_fresh_session: bool = field(default_factory=lambda: os.getenv(
+        "GSS_CHECKOUT_REQUIRE_FRESH_SESSION", "false"
+    ).strip().lower() in {"1", "true", "yes"})
 
     async def create_checkout(self, req: CheckoutRequest) -> CheckoutResult:
         if not req.session:
@@ -103,7 +106,7 @@ class UpstreamCheckoutAdapter(CheckoutAdapterBase):
         used_proxy = proxy
         created = None
         if req.plan is Plan.TEAM:
-            # Team 只允许通过已预检的代理访问上游；候选为原 SID + 最多两个新 SID。
+            # Preflight the configured route; with no proxy configured use the direct route.
             for candidate in _team_proxy_candidates(proxy):
                 reachable = await asyncio.to_thread(
                     _probe_stripe_proxy,
@@ -118,7 +121,11 @@ class UpstreamCheckoutAdapter(CheckoutAdapterBase):
                     used_proxy = candidate
                     break
                 except DomainError as exc:
-                    if exc.code is not ErrorCode.CHECKOUT_UPSTREAM_ERROR or "异常流量" not in str(exc):
+                    recovery = getattr(exc, "checkout_recovery", None)
+                    if recovery is not None:
+                        exc.checkout_recovery = self._result(req, recovery, candidate)
+                    if (exc.detail.get("checkout_submitted") is True
+                            or exc.code is not ErrorCode.CHECKOUT_UPSTREAM_ERROR or "异常流量" not in str(exc)):
                         raise
                     logger.warning("checkout_proxy_failed stage=team_create code=unusual_activity")
                     continue
@@ -138,9 +145,13 @@ class UpstreamCheckoutAdapter(CheckoutAdapterBase):
                     raise
                 created = await asyncio.to_thread(self._create, req, rotated)
                 used_proxy = rotated
+        return self._result(req, created, used_proxy)
+
+    @staticmethod
+    def _result(req: CheckoutRequest, created, used_proxy: Optional[str]) -> CheckoutResult:
         amount = created.amount
-        # Team 托管长链的实际价格（席位、周期、优惠码）只在 Stripe 页面上有，拿不到报价就留空，
-        # 不能拿写死的 25 × 席位数冒充应付金额。
+        # Team uses the final checkout quote, including seats, interval and promotion.
+        # Missing upstream totals stay unset.
         if amount is None and req.plan is not Plan.TEAM:
             amount = Decimal("0.00") if req.billing_mode is BillingMode.PROMO else _list_price(req)
         return CheckoutResult(
@@ -157,15 +168,30 @@ class UpstreamCheckoutAdapter(CheckoutAdapterBase):
             confirm_return_url=created.confirm_return_url or "",
             effective_proxy=used_proxy,
             refreshed_session=getattr(created, "refreshed_session", None),
+            account_id=getattr(created, "account_id", None),
+            team_context=getattr(created, "team_context", None),
         )
 
     def _create(self, req: CheckoutRequest, proxy: Optional[str]):
         client = ChatGPTClient.from_raw_session(req.session, proxy=proxy)
         client.timeout = float(self.timeout)
-        # 出口已对齐账单国：先用同一出口刷新 session，让 accessToken/cookie 与
-        # 本次 IP 同批次，降低 403 与 unusual activity 概率。软失败不阻断。
-        client.refresh_session()
         try:
+            try:
+                refreshed = client.refresh_session()
+            except Exception:
+                if not self.require_fresh_session:
+                    raise
+                refreshed = False
+            if self.require_fresh_session and refreshed is not True:
+                reason = getattr(client, "_refresh_outcome", None)
+                code = {
+                    "missing_cookie": ErrorCode.INVALID_SESSION,
+                    "empty_session": ErrorCode.SESSION_EXPIRED,
+                }.get(reason, ErrorCode.CHECKOUT_UPSTREAM_ERROR)
+                raise DomainError(
+                    code, "建单前未能确认会话刷新成功，本次未提交结账。",
+                    {"stage": "session_preflight", "checkout_submitted": False},
+                )
             return client.create_checkout(
                 plan=str(req.plan),
                 country=req.billing_country,

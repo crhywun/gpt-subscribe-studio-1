@@ -235,6 +235,49 @@ def test_expired_session_token_is_rejected(monkeypatch) -> None:
     assert store.orders == {}
 
 
+@pytest.mark.parametrize("refresh_ok", [False, True])
+def test_plus_order_requires_successful_refresh_when_enabled(monkeypatch, refresh_ok):
+    from types import SimpleNamespace
+
+    from gss_api.runtime import build_pipeline
+    from gss_checkout import UpstreamCheckoutAdapter
+    from gss_core.chatgpt import ChatGPTClient, CheckoutSession
+    from gss_contracts import OrderStatus
+
+    calls = []
+
+    def refresh():
+        calls.append("refresh")
+        return refresh_ok
+
+    def create(**kwargs):
+        calls.append("checkout")
+        return CheckoutSession(checkout_session_id="cs_fixture", publishable_key="pk_fixture",
+                               account_id="fixture", checkout_url="https://example.invalid/checkout", currency="USD")
+
+    client = SimpleNamespace(refresh_session=refresh, create_checkout=create, close=lambda: None,
+                             _refresh_outcome="empty_session")
+    monkeypatch.setenv("GSS_USE_FAKE", "1")
+    monkeypatch.setenv("GSS_CHECKOUT_REQUIRE_FRESH_SESSION", "true")
+    monkeypatch.setattr(ChatGPTClient, "from_raw_session", lambda *args, **kwargs: client)
+    pipeline = build_pipeline()
+    pipeline.deps.checkout = UpstreamCheckoutAdapter()
+    monkeypatch.setattr("gss_api.routers.orders.build_pipeline", lambda: pipeline)
+    store.clear()
+    response = _order_with_session(TestClient(create_app()), '{"accessToken":"synthetic-session"}')
+    if refresh_ok:
+        assert response.status_code == 201
+        assert calls == ["refresh", "checkout"]
+    else:
+        assert response.status_code == 401
+        assert response.json()["detail"]["code"] == "session_expired"
+        assert calls == ["refresh"]
+        assert len(store.orders) == 1
+        order = next(iter(store.orders.values()))
+        assert order.status is OrderStatus.REJECTED
+        assert not store.view(order.id).checkout_session_id
+
+
 def test_sse_frames_are_valid_json() -> None:
     import json
 

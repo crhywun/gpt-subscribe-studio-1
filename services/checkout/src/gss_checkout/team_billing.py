@@ -27,12 +27,20 @@ class TeamTerms(TeamSelection):
 
     workspace_name: str = Field(min_length=1, max_length=100)
     billing_country: str
+    promo_code: str | None = Field(default=None, min_length=1, max_length=200, repr=False)
 
     @field_validator("workspace_name")
     @classmethod
     def printable_workspace_name(cls, value: str) -> str:
         if any(category(c) in {"Cc", "Cs", "Zl", "Zp"} for c in value):
             raise ValueError("工作区名称包含控制字符")
+        return value
+
+    @field_validator("promo_code")
+    @classmethod
+    def printable_promo_code(cls, value: str | None) -> str | None:
+        if value and any(category(c) in {"Cc", "Cs", "Zl", "Zp"} for c in value):
+            raise ValueError("优惠码包含控制字符")
         return value
 
     @field_validator("billing_country")
@@ -141,6 +149,10 @@ class BillingConflict(Exception):
     """The merchant already reserved this order ID for different terms."""
 
 
+class BillingPromoRejected(Exception):
+    """The merchant declined the given promotion code."""
+
+
 class TeamBilling:
     def __init__(self, endpoint: str, token: str):
         self.endpoint = endpoint.rstrip("/")
@@ -174,11 +186,14 @@ class TeamBilling:
                     response = await client.get(url, headers=headers)
                 else:
                     headers["Idempotency-Key"] = order_id
-                    response = await client.put(url, headers=headers, json={"plan": "team", "terms": terms.model_dump()})
+                    body = {"plan": "team", "terms": terms.model_dump(exclude_none=True)}
+                    response = await client.put(url, headers=headers, json=body)
             if terms is None and response.status_code == 404:
                 raise BillingOrderMissing
             if terms is not None and response.status_code == 409:
                 raise BillingConflict
+            if terms is not None and terms.promo_code and response.status_code == 422:
+                raise BillingPromoRejected
             response.raise_for_status()
         except httpx.HTTPError:
             raise BillingUnavailable from None

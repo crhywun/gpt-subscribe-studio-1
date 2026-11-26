@@ -54,7 +54,7 @@ def billing(monkeypatch):
 
 
 def create(api, headers=KEY, **overrides):
-    return api.post("/api/orders", headers=headers, json={"plan": "team", **TERMS, **overrides})
+    return api.post("/api/orders", headers=headers, json={"plan": "team", "checkout_flow": "connector", **TERMS, **overrides})
 
 
 def test_missing_connector_and_missing_key_do_not_create_orders(billing, monkeypatch):
@@ -74,6 +74,7 @@ def test_missing_connector_and_missing_key_do_not_create_orders(billing, monkeyp
     {"workspace_name": "   "}, {"workspace_name": "A" * 101}, {"workspace_name": "a\nb"},
     {"seat_quantity": True}, {"seat_quantity": "8"}, {"seat_quantity": 2.5},
     {"seat_quantity": 0}, {"seat_quantity": 1000}, {"price_interval": "week"}, {"billing_country": "XX"},
+    {"promo_code": "A" * 201},
 ])
 def test_invalid_terms_stop_before_issuing_checkout(billing, fields):
     api, _, requests, _, _ = billing
@@ -86,7 +87,7 @@ def test_supported_intervals_and_seat_limits_reach_merchant(billing, seats, inte
     api, snapshot, _, control, _ = billing
     terms = {**TERMS, "seat_quantity": seats if seats is not None else 5, "price_interval": interval}
     snapshot["terms"] = control["expected_terms"] = terms
-    body = {"plan": "team", **terms}
+    body = {"plan": "team", "checkout_flow": "connector", **terms}
     if seats is None:
         del body["seat_quantity"]
     result = api.post("/api/orders", headers=KEY, json=body)
@@ -106,6 +107,42 @@ def test_same_key_returns_original_order_and_cannot_change_terms(billing):
     assert create(api, seat_quantity=9).status_code == 409
     assert create(api, plan="plus").status_code == 409
     assert requests == [("PUT", order["id"])]
+
+
+def test_team_promotion_is_optional_and_kept_with_the_original_order(billing):
+    api, snapshot, requests, control, _ = billing
+    direct = create(api, promo_code="   ")
+    assert direct.status_code == 201
+    assert direct.json()["team_promo_requested"] is False
+
+    code = "FIXTURE-OFFER"
+    promo_key = {"Idempotency-Key": "team-promo-retry"}
+    snapshot["terms"] = control["expected_terms"] = {**TERMS, "promo_code": code}
+    created = create(api, headers=promo_key, promo_code=f" {code} ")
+    assert created.status_code == 201
+    promo_order = created.json()
+    assert promo_order["team_promo_requested"] is True
+    assert promo_order["promo_code"] is None and code not in created.text
+    assert create(api, headers=promo_key, promo_code=code).json()["id"] == promo_order["id"]
+    assert create(api, headers=promo_key).status_code == 409
+    assert create(api, headers=promo_key, promo_code="OTHER-CODE").status_code == 409
+
+    store.clear()
+    restored = api.get("/api/team-billing/order", headers=promo_key)
+    assert restored.status_code == 200
+    assert restored.json() == promo_order
+    assert requests == [("PUT", direct.json()["id"]), ("PUT", promo_order["id"]), ("GET", promo_order["id"])]
+
+
+@pytest.mark.parametrize(("provider_status", "expected_status"), [(422, 422), (200, 502)])
+def test_team_promotion_failure_never_continues_as_a_direct_order(billing, provider_status, expected_status):
+    api, _, requests, control, _ = billing
+    control["expected_terms"] = {**TERMS, "promo_code": "FIXTURE-OFFER"}
+    control["status"] = provider_status
+    rejected = create(api, promo_code="FIXTURE-OFFER")
+    assert rejected.status_code == expected_status
+    assert len(requests) == 1 and requests[0][0] == "PUT"
+    assert not store.orders
 
 
 def test_lost_creation_response_reuses_provider_order_across_restart(billing):
@@ -350,7 +387,7 @@ def test_parallel_creation_only_issues_one_checkout(billing):
 
     async def run():
         async with real_client(transport=httpx.ASGITransport(app=api.app), base_url="http://testserver") as concurrent:
-            responses = await asyncio.gather(*[concurrent.post("/api/orders", headers=KEY, json={"plan": "team", **TERMS}) for _ in range(4)])
+            responses = await asyncio.gather(*[concurrent.post("/api/orders", headers=KEY, json={"plan": "team", "checkout_flow": "connector", **TERMS}) for _ in range(4)])
             assert all(res.status_code == 201 for res in responses)
             assert len({res.json()["id"] for res in responses}) == 1
 

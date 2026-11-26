@@ -66,6 +66,8 @@ class CheckoutResult:
     confirm_return_url: str = ""
     effective_proxy: Optional[str] = field(default=None, repr=False)
     refreshed_session: Optional[str] = field(default=None, repr=False)
+    account_id: Optional[str] = field(default=None, repr=False)
+    team_context: Optional[Dict[str, Any]] = field(default=None, repr=False)
 
 
 @runtime_checkable

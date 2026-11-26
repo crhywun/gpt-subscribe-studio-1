@@ -9,6 +9,7 @@ import {
   verifyOrder,
   type Order,
   type PromoEligibility,
+  type ProtocolPayResult,
 } from "../api/client";
 import { SUCCESS_STATUSES, isSettled, readTeamOrderReference } from "../api/history";
 import { subscribeOrderUpdates, type OrderUpdateEvent } from "../api/events";
@@ -48,6 +49,9 @@ function PlusOrderNew({ onRecord, onPlan }: Props & { onPlan: (plan: Family) => 
   const [promoError, setPromoError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [protocolBusy, setProtocolBusy] = useState(false);
+  const [protocolResult, setProtocolResult] = useState<ProtocolPayResult | null>(null);
+  const protocolResumeAllowed = protocolResult?.state === "pending" && protocolResult.resume_allowed === true
+    && (protocolResult.stage === "setup" || protocolResult.stage === "payment");
   // 统一走服务端协议支付，不再提供浏览器输入框模式。
   const payMode = "protocol" as const;
   const step = result ? 2 : order ? 1 : 0;
@@ -68,6 +72,7 @@ function PlusOrderNew({ onRecord, onPlan }: Props & { onPlan: (plan: Family) => 
     setPromoCampaignId("");
     setPromoError(null);
     setProtocolBusy(false);
+    setProtocolResult(null);
     const url = new URL(window.location.href);
     url.searchParams.delete("setup_order");
     window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
@@ -320,7 +325,7 @@ function PlusOrderNew({ onRecord, onPlan }: Props & { onPlan: (plan: Family) => 
                 </Paper>
               )}
               <Text size="xs" c="dimmed">
-                协议模式：沿用当前订单 checkout，随机生成一套设备（UA/UA-CH/屏幕/时区/guid-muid-sid），先发 m.stripe.com/6 指纹与 r.stripe.com/b 事件流，再核算税费、创建 confirmation_tokens、完成 ChatGPT confirm 与 PaymentIntent confirm，最后 GET checkout 核对 complete / paid 并查询订阅。
+                协议模式：沿用当前 Session 与订单 checkout，核算税费并核对已确认报价，再创建 confirmation_tokens（CToken）、完成 ChatGPT confirm（商户确认）与 PaymentIntent confirm / SetupIntent confirm，最后通过 GET checkout 核对 complete / paid 或 no_payment_required 并查询订阅。
               </Text>
             </Stack>
           )}
@@ -338,7 +343,8 @@ function PlusOrderNew({ onRecord, onPlan }: Props & { onPlan: (plan: Family) => 
                 key={order.id}
                 orderId={order.id}
                 bindBeforePay
-                submissionDisabled={order.status !== "awaiting_payment"}
+                submissionDisabled={isSettled(order.status) || order.status === "refunded"
+                  || (order.status !== "awaiting_payment" && !protocolResumeAllowed)}
                 sessionEmail={order.session_email}
                 country={order.billing_country || country}
                 amount={order.amount}
@@ -349,12 +355,11 @@ function PlusOrderNew({ onRecord, onPlan }: Props & { onPlan: (plan: Family) => 
                 disabled={busy}
                 onBusyChange={setProtocolBusy}
                 onDone={(out) => {
-                  void (async () => {
-                    const latest = out.order || await getOrder(order.id).catch(() => null);
-                    if (!latest || latest.plan !== "plus" || latest.id !== currentOrderId.current) return;
-                    setOrder((current) => current?.id === latest.id ? latest : current);
-                    if (latest.subscription?.active || SUCCESS_STATUSES.includes(latest.status)) finish(latest);
-                  })();
+                  const latest = out.order;
+                  if (!latest || latest.plan !== "plus" || latest.checkout_flow !== "protocol" || latest.id !== currentOrderId.current) return;
+                  setProtocolResult(out);
+                  setOrder((current) => current?.id === latest.id ? latest : current);
+                  if (latest.subscription?.active || SUCCESS_STATUSES.includes(latest.status)) finish(latest);
                 }}
               />
             </Stack>

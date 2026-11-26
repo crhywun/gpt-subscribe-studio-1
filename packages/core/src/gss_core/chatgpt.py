@@ -18,6 +18,10 @@ from gss_core.billing import address_for
 from gss_core.countries import currency_for, locale_for, timezone_for
 from gss_core.money import quote_from_payload
 from gss_core.redaction import redact_sensitive
+from gss_core.team_checkout import (
+    account_ids as team_account_ids, team_seats, team_terms,
+    validate_checkout as validate_team_checkout,
+)
 from gss_core.sentinel import extract_attestation, extract_build, header_value, mint, so_header_value
 from gss_core.session_token import (
     SessionBundle, canonical_session_cookies, parse_session_bundle, session_cookie_value,
@@ -191,15 +195,8 @@ def _elements_session_client_fields(
 
 
 def clamp_team_seats(value: Any) -> int:
-    try:
-        seats = int(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("Team 席位必须是整数") from exc
-    if seats < 2:
-        raise ValueError("Team 最少 2 个席位")
-    if seats > 999:
-        raise ValueError("Team 最多 999 个席位")
-    return seats
+    """Validate without rounding; capture #333 explicitly permits one seat."""
+    return team_seats(value)
 
 
 def _first_id(pattern: re.Pattern[str], *blobs: Any) -> str:
@@ -375,15 +372,15 @@ def _checkout_body(
     price_interval: str = "month",
 ) -> Dict[str, Any]:
     if str(plan) == "team":
-        seats = clamp_team_seats(seat_quantity)
-        interval = "year" if str(price_interval).lower() == "year" else "month"
-        # HAR 证实 Team 已迁移到 Stripe Custom Checkout（checkout_ui_mode=custom +
-        # manual approval），不再走旧的 redirect 托管长链。字段对齐官方抓包。
-        cancel_url = (
-            f"{APP_BASE}/?cta_tab=business&highlight_plan=team&default_tab=business"
-            f"&source=chatgpt_web_merged&numSeats={seats}&selectedPlan={interval}"
-            f"&standardSeats={seats}&premiumSeats=0#pricing"
-        )
+        terms = team_terms({"workspace_name": workspace_name or "Team Workspace",
+            "seat_quantity": seat_quantity, "price_interval": price_interval,
+            "billing_country": country, "promo_code": promo_code})
+        seats, interval = terms["seat_quantity"], terms["price_interval"]
+        # Both Team captures return an oaics_ custom checkout with manual approval.
+        cancel_params = {"price_interval": interval, "selectedPlan": interval}
+        if terms.get("promo_code"):
+            cancel_params["promoCode"] = terms["promo_code"]
+        cancel_url = f"{APP_BASE}/pricing/offers?" + urlencode(cancel_params)
         body: Dict[str, Any] = {
             "entry_point": "team_workspace_purchase_modal",
             "plan_name": "chatgptteamplan",
@@ -394,9 +391,8 @@ def _checkout_body(
             "checkout_appearance": "light",
             "purchase_attempt_id": str(uuid.uuid4()),
             "checkout_ui_mode": "custom",
-            "check_card_proxy": True,
             "team_plan_data": {
-                "workspace_name": (workspace_name or "Team Workspace")[:80],
+                "workspace_name": terms["workspace_name"],
                 "price_interval": interval,
                 "seat_quantity": seats,
                 "seat_quantities": [
@@ -405,9 +401,8 @@ def _checkout_body(
                 ],
             },
         }
-        code = str(promo_code or "").strip()
-        if code:
-            body["promo_code"] = code[:80]
+        if terms.get("promo_code"):
+            body["promo_code"] = terms["promo_code"]
         return body
     body = {
         "entry_point": "all_plans_pricing_modal",
@@ -429,7 +424,7 @@ def _checkout_body(
             "is_coupon_from_query_param": False,
         }
     # Personal Plus/Go campaigns use promo_campaign_id. Keep promo_code for the
-    # hosted Team flow, whose checkout accepts an explicit code field.
+    # Team custom flow, whose checkout accepts an explicit code field.
     return body
 
 
@@ -458,6 +453,7 @@ class CheckoutSession:
     checkout_kind: str = "custom"
     confirm_return_url: str = ""
     refreshed_session: Optional[str] = field(default=None, repr=False)
+    team_context: Optional[Dict[str, Any]] = None
 
 
 def jwt_account_id(access_token: str) -> str:
@@ -1036,8 +1032,18 @@ class ChatGPTClient:
     ) -> CheckoutSession:
         country = country.upper()
         currency = currency_for(country)
-        # HAR 证实 Team 现在返回 cs_live custom session；旧 redirect 长链只用于历史订单。
+        # Team #182/#683 return oaics_ custom sessions, not hosted cs_ links.
         hosted = False
+        terms = team_terms({"workspace_name": workspace_name or "Team Workspace",
+            "seat_quantity": seat_quantity, "price_interval": price_interval,
+            "billing_country": country, "promo_code": promo_code}) if str(plan) == "team" else None
+        team_context = None
+        if terms is not None:
+            # Persist the browser actually used to create this Team checkout.
+            # A later worker/host must not replace missing import metadata with
+            # a fresh OS/UA/region when preparing Elements or solving Radar.
+            self.apply_region_defaults(country)
+            self.fingerprint = self.browser_identity
         campaign_id = str(promo_campaign_id or "").strip()[:120]
         page_url = (
             f"{APP_BASE}/?promo_campaign={quote(campaign_id or 'plus-1-month-free', safe='')}"
@@ -1060,12 +1066,24 @@ class ChatGPTClient:
             seat_quantity=seat_quantity,
             price_interval=price_interval,
         )
+        if terms is not None:
+            existing = team_account_ids(self.team_accounts_payload())
+            if self.account_id not in existing:
+                raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Team 购买账号缺少建单前证据")
+            team_context = {"account_id": self.account_id, "existing_account_ids": existing, "terms": terms}
         path = "/backend-api/payments/checkout"
         def submit_checkout() -> Any:
-            return self.http.post(
-                f"{APP_BASE}{path}", json=body,
-                headers=self._route_headers(path, page_url=page_url), timeout=self.timeout,
-            )
+            try:
+                return self.http.post(
+                    f"{APP_BASE}{path}", json=body,
+                    headers=self._route_headers(path, page_url=page_url), timeout=self.timeout,
+                )
+            except Exception as exc:
+                if team_context is None:
+                    raise
+                raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR,
+                    "Team 建单响应中断，保留本次提交记录",
+                    {"checkout_submitted": True}) from exc
 
         response = submit_checkout()
         if int(getattr(response, "status_code", 0) or 0) == 401:
@@ -1076,114 +1094,187 @@ class ChatGPTClient:
                 raise self._authentication_error(path)
             if not self.account_id:
                 self.hydrate()
+            if team_context is not None and self.account_id != team_context["account_id"]:
+                raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Team 认证刷新后的购买账号发生变化")
             self.prepare_risk(flow="chatgpt_checkout", page_url=page_url, country=country)
             self._sync_identity_headers()
             response = submit_checkout()
             if int(getattr(response, "status_code", 0) or 0) == 401:
                 raise self._authentication_error(path)
-        if int(getattr(response, "status_code", 0) or 0) >= 400:
-            self._raise(ErrorCode.CHECKOUT_UPSTREAM_ERROR, response, "创建结账")
-        payload = _json(response)
-        raw_url = str(payload.get("url") or payload.get("checkout_url") or "").strip()
-        checkout_id = public_checkout_id(
-            payload.get("checkout_session_id") or payload.get("session_id") or payload.get("id") or ""
-        )
-        stripe_id = stripe_checkout_id(payload, raw_url, checkout_id)
-        internal_id = openai_internal_checkout_id(payload, raw_url, checkout_id)
-        if hosted:
-            url = hosted_checkout_url(raw_url, stripe_id or checkout_id)
-            if not url:
-                raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "未拿到 Team 托管长链")
-            session_id = stripe_id or checkout_id
-        else:
-            # 官方晚间 SPA 常把 cs_live 放在顶层 id；内部 confirm 仍要 oaics_（若响应里有）。
-            session_id = internal_id or checkout_id or stripe_id
-            if not session_id:
-                raise DomainError(
-                    ErrorCode.CHECKOUT_UPSTREAM_ERROR,
-                    f"结账响应缺少 session id: {redact_sensitive(str(payload)[:240])}",
-                )
+        session_id = ""
+        checkout_recovery: Optional[CheckoutSession] = None
+        try:
+            if int(getattr(response, "status_code", 0) or 0) >= 400:
+                self._raise(ErrorCode.CHECKOUT_UPSTREAM_ERROR, response, "创建结账")
+            payload = _json(response)
+            raw_url = str(payload.get("url") or payload.get("checkout_url") or "").strip()
+            checkout_id = public_checkout_id(
+                payload.get("checkout_session_id") or payload.get("session_id") or payload.get("id") or ""
+            )
+            stripe_id = stripe_checkout_id(payload, raw_url, checkout_id)
+            internal_id = openai_internal_checkout_id(payload, raw_url, checkout_id)
+            if hosted:
+                url = hosted_checkout_url(raw_url, stripe_id or checkout_id)
+                if not url:
+                    raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "未拿到 Team 托管长链")
+                session_id = stripe_id or checkout_id
+            else:
+                # 官方晚间 SPA 常把 cs_live 放在顶层 id；内部 confirm 仍要 oaics_（若响应里有）。
+                session_id = internal_id or checkout_id or stripe_id
+                if not session_id:
+                    raise DomainError(
+                        ErrorCode.CHECKOUT_UPSTREAM_ERROR,
+                        f"结账响应缺少 session id: {redact_sensitive(str(payload)[:240])}",
+                    )
+                processor = str(payload.get("processor_entity") or _processor(country))
+                path_id = stripe_id if (session_id.startswith("oaics_") and stripe_id) else session_id
+                url = raw_url if raw_url.startswith("http") else f"{APP_BASE}/checkout/{processor}/{path_id}"
             processor = str(payload.get("processor_entity") or _processor(country))
-            path_id = stripe_id if (session_id.startswith("oaics_") and stripe_id) else session_id
-            url = raw_url if raw_url.startswith("http") else f"{APP_BASE}/checkout/{processor}/{path_id}"
-        processor = str(payload.get("processor_entity") or _processor(country))
-        logger.info(
-            "checkout_session_kind=%s processor=%s hosted=%s",
-            session_id.split("_", 1)[0] + "_" if "_" in session_id else "?",
-            processor,
-            hosted,
-        )
-        confirm_return = str(payload.get("confirm_return_url") or "").strip()
-        if not hosted and not confirm_return:
-            confirm_return = stripe_verify_url(session_id, processor=processor, plan=plan)
-        pk = str(payload.get("publishable_key") or payload.get("publishableKey") or "").strip()
-        if not pk.startswith(("pk_live_", "pk_test_")):
-            try:
-                pk = self._publishable_key()
-            except DomainError:
-                # 托管长链拿不到公钥时降级为纯链接模式（用户手动去 Stripe 页支付）；
-                # custom 会话没有公钥就无法支付，必须抛错。
-                if not hosted:
-                    raise
-                pk = ""
-        page = url if str(url).startswith("http") else page_url
-        amount, quote_currency = quote_from_payload(payload, currency)
-        if not hosted:
-            refreshed, refreshed_currency = self._quote_from_context(
-                processor=processor, checkout_id=session_id, page_url=page, currency=quote_currency or currency
+            if team_context is not None:
+                # The internal Team session is the canonical page/confirm identity
+                # even when the response also exposes an unrelated Stripe URL.
+                url = f"{APP_BASE}/checkout/{processor}/{session_id}"
+            logger.info(
+                "checkout_session_kind=%s processor=%s hosted=%s",
+                session_id.split("_", 1)[0] + "_" if "_" in session_id else "?",
+                processor,
+                hosted,
             )
-            if refreshed is not None:
-                amount, quote_currency = refreshed, refreshed_currency
-            billing = address_for(country)
-            taxed, taxed_currency = self._quote_from_taxes(
-                checkout_id=session_id,
-                page_url=page,
-                currency=quote_currency or currency,
-                billing=billing,
-                processor=processor,
-            )
-            if taxed is not None:
-                amount, quote_currency = taxed, taxed_currency
-        if not hosted and str(plan) == "team":
-            updated = self._update_team_checkout(
-                session_id,
-                processor_entity=processor,
-                plan_name=_PLAN_NAME.get(str(plan), "chatgptteamplan"),
-                price_interval=price_interval,
-                seat_quantity=seat_quantity,
-                promo_campaign_id=campaign_id,
-                page_url=page,
-            )
-            if updated:
-                refreshed, refreshed_currency = quote_from_payload(
-                    updated.get("checkout_session") or updated,
-                    quote_currency or currency,
+            confirm_return = str(payload.get("confirm_return_url") or "").strip()
+            if not hosted and not confirm_return:
+                confirm_return = stripe_verify_url(session_id, processor=processor, plan=plan)
+            pk = str(payload.get("publishable_key") or payload.get("publishableKey") or "").strip()
+            if not pk.startswith(("pk_live_", "pk_test_")):
+                try:
+                    pk = self._publishable_key()
+                except DomainError:
+                    # 托管长链拿不到公钥时降级为纯链接模式（用户手动去 Stripe 页支付）；
+                    # custom 会话没有公钥就无法支付，必须抛错。
+                    if not hosted:
+                        raise
+                    pk = ""
+            page = url if str(url).startswith("http") else page_url
+            amount, quote_currency = quote_from_payload(payload, currency)
+            if team_context is not None:
+                # Bind a single producer object. A cs_ response is not evidence of an
+                # internal confirm API or of a conversion/finalize route.
+                if payload.get("checkout_session_id") != session_id or not session_id.startswith("oaics_"):
+                    raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR,
+                        "Team 响应尚未给出已验证的内部 custom 结账", {"checkout_session_id": session_id})
+                team_context["checkout_id"] = session_id
+                try:
+                    quote_info = validate_team_checkout(payload, checkout_id=session_id, publishable_key=pk,
+                        processor=processor, account_id=self.account_id, currency=currency,
+                        terms=terms, binding=team_context, check_terms=False)
+                    team_context["workspace_id"] = quote_info["workspace_id"]
+                    team_context["quote"] = {"currency": currency}
+                    self._merge_cookies()
+                    # Credentials remain on this private exception handoff object.
+                    # The pre-update five-seat offer is not a payable order quote.
+                    checkout_recovery = CheckoutSession(
+                        checkout_session_id=session_id, publishable_key=pk, account_id=self.account_id,
+                        checkout_url=url, currency=currency, amount=None, processor_entity=processor,
+                        attestation=self.attestation, client_build_number=self.client_build_number,
+                        client_version=self.client_version, oai_session_id=self.oai_session_id,
+                        customer_session_client_secret=str(payload.get("customer_session_client_secret") or ""),
+                        checkout_kind="custom", confirm_return_url=confirm_return,
+                        refreshed_session=self.export_session(), team_context=team_context)
+                    updated = self._update_team_checkout(session_id, processor_entity=processor,
+                        plan_name="chatgptteamplan", price_interval=terms["price_interval"],
+                        seat_quantity=terms["seat_quantity"], promo_code=terms.get("promo_code", ""),
+                        promo_campaign_id=campaign_id, page_url=page)
+                    updated_session = updated.get("checkout_session")
+                    if updated.get("success") is not True:
+                        raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Team 条款更新未确认成功",
+                            {"checkout_update_rejected": updated.get("success") is False})
+                    quote_info = validate_team_checkout(updated_session, checkout_id=session_id, publishable_key=pk,
+                        processor=processor, account_id=self.account_id, currency=currency,
+                        terms=terms, binding=team_context)
+                    # Price the requested seats and promo on this same checkout.
+                    route = "/backend-api/payments/checkout/taxes"
+                    taxed = self.http.post(APP_BASE + route, json=_taxes_body(checkout_id=session_id,
+                        billing=address_for(country), processor=processor, currency=currency),
+                        headers=self._route_headers(route, page_url=page), timeout=self.timeout)
+                    if int(getattr(taxed, "status_code", 0) or 0) >= 400:
+                        self._raise(ErrorCode.CHECKOUT_UPSTREAM_ERROR, taxed, "Team 账单税费")
+                    quote_info = validate_team_checkout(_json(taxed).get("checkout_session"),
+                        checkout_id=session_id, publishable_key=pk, processor=processor,
+                        account_id=self.account_id, currency=currency, terms=terms, binding=team_context)
+                    from gss_core.saved_card_protocol import _factor
+                    amount = Decimal(quote_info["amount_minor"]) / _factor(currency)
+                    quote_currency = currency
+                    team_context["quote"] = {k: v for k, v in quote_info.items() if k != "workspace_id"}
+                except Exception as exc:
+                    # Preserve the original checkout after a downstream failure. The
+                    # caller can inspect it; this method never creates a replacement.
+                    detail = {"checkout_session_id": session_id, "checkout_submitted": True}
+                    if isinstance(exc, DomainError) and exc.detail.get("checkout_update_rejected"):
+                        # A refused coupon/terms update must never turn into a
+                        # regular-price payable quote through a later GET.
+                        checkout_recovery = None
+                        detail["checkout_update_rejected"] = True
+                    raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR,
+                        "Team 已建单，条款或报价待核实；请查询原结账", detail) from exc
+            elif not hosted:
+                refreshed, refreshed_currency = self._quote_from_context(
+                    processor=processor, checkout_id=session_id, page_url=page, currency=quote_currency or currency
                 )
                 if refreshed is not None:
-                    amount, quote_currency = refreshed, refreshed_currency or quote_currency
-        customer_session = str(
-            payload.get("customer_session_client_secret")
-            or payload.get("customerSessionClientSecret")
-            or ""
-        ).strip()
-        self._merge_cookies()
-        return CheckoutSession(
-            checkout_session_id=session_id,
-            publishable_key=pk,
-            account_id=self.account_id,
-            checkout_url=url,
-            currency=quote_currency or currency,
-            amount=amount,
-            processor_entity=processor,
-            attestation=self.attestation,
-            client_build_number=self.client_build_number,
-            client_version=self.client_version,
-            oai_session_id=self.oai_session_id,
-            customer_session_client_secret=customer_session,
-            checkout_kind="hosted" if hosted else "custom",
-            confirm_return_url="" if hosted else confirm_return,
-            refreshed_session=self.export_session(),
-        )
+                    amount, quote_currency = refreshed, refreshed_currency
+                billing = address_for(country)
+                taxed, taxed_currency = self._quote_from_taxes(
+                    checkout_id=session_id,
+                    page_url=page,
+                    currency=quote_currency or currency,
+                    billing=billing,
+                    processor=processor,
+                )
+                if taxed is not None:
+                    amount, quote_currency = taxed, taxed_currency
+            customer_session = str(
+                payload.get("customer_session_client_secret")
+                or payload.get("customerSessionClientSecret")
+                or ""
+            ).strip()
+            self._merge_cookies()
+            return CheckoutSession(
+                checkout_session_id=session_id,
+                publishable_key=pk,
+                account_id=self.account_id,
+                checkout_url=url,
+                currency=quote_currency or currency,
+                amount=amount,
+                processor_entity=processor,
+                attestation=self.attestation,
+                client_build_number=self.client_build_number,
+                client_version=self.client_version,
+                oai_session_id=self.oai_session_id,
+                customer_session_client_secret=customer_session,
+                checkout_kind="hosted" if hosted else "custom",
+                confirm_return_url="" if hosted else confirm_return,
+                refreshed_session=self.export_session(),
+                team_context=team_context,
+            )
+        except DomainError as exc:
+            status = int(getattr(response, "status_code", 0) or 0)
+            if team_context is not None and (status < 400 or status >= 500):
+                exc.detail["checkout_submitted"] = True
+                if session_id:
+                    exc.detail["checkout_session_id"] = session_id
+                if checkout_recovery is not None:
+                    checkout_recovery.refreshed_session = self.export_session()
+                    exc.checkout_recovery = checkout_recovery
+            raise
+        except Exception as exc:
+            if team_context is None:
+                raise
+            failure = DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR,
+                "Team 建单后的响应待核实，保留原结账",
+                {"checkout_submitted": True, "checkout_session_id": session_id})
+            if checkout_recovery is not None:
+                checkout_recovery.refreshed_session = self.export_session()
+                failure.checkout_recovery = checkout_recovery
+            raise failure from exc
 
     def _publishable_key(self) -> str:
         path = "/backend-api/payments/stripe_client_bootstrap"
@@ -1261,14 +1352,17 @@ class ChatGPTClient:
         price_interval: str,
         seat_quantity: int,
         promo_campaign_id: str = "",
+        promo_code: str = "",
         page_url: str = "",
     ) -> Dict[str, Any]:
-        """HAR: Team custom checkout 在 Stripe init 前后用 checkout/update 固化席位/周期。"""
+        """HAR #333: update the same internal checkout, retaining seats/period/promo."""
         session_id = public_checkout_id(checkout_session_id)
         if not session_id:
-            return {}
+            raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Team 更新缺少结账 ID")
         seats = clamp_team_seats(seat_quantity)
-        interval = "year" if str(price_interval).lower() == "year" else "month"
+        if price_interval not in {"month", "year"}:
+            raise ValueError("Team 账单周期须为 month 或 year")
+        interval = price_interval
         route = "/backend-api/payments/checkout/update"
         body: Dict[str, Any] = {
             "checkout_session_id": session_id,
@@ -1282,19 +1376,30 @@ class ChatGPTClient:
             ],
             "promo_campaign": str(promo_campaign_id or "").strip() or None,
         }
-        try:
-            response = self.http.post(
-                f"{APP_BASE}{route}",
-                json=body,
-                headers=self._route_headers(route, page_url=page_url or f"{APP_BASE}/"),
-                timeout=self.timeout,
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.info("team_checkout_update_failed session=%s error=%s", session_id[:16], redact_sensitive(str(exc))[:120])
-            return {}
+        if promo_code:
+            body["promo_code"] = promo_code
+        response = self.http.post(
+            f"{APP_BASE}{route}", json=body,
+            headers=self._route_headers(route, page_url=page_url or f"{APP_BASE}/"),
+            timeout=self.timeout,
+        )
+        status = int(getattr(response, "status_code", 0) or 0)
+        if status >= 400:
+            try:
+                self._raise(ErrorCode.CHECKOUT_UPSTREAM_ERROR, response, "Team 条款更新")
+            except DomainError as exc:
+                if status < 500:
+                    exc.detail["checkout_update_rejected"] = True
+                raise
+        return _json(response)
+
+    def team_accounts_payload(self) -> Dict[str, Any]:
+        """Read the complete account map without changing the active workspace."""
+        response = self._get_with_session_retry(ACCOUNTS_CHECK_PATH,
+            params={"timezone_offset_min": str(self.browser_timezone_offset_min)},
+            expected_account=self.account_id)
         if int(getattr(response, "status_code", 0) or 0) >= 400:
-            logger.info("team_checkout_update status=%s session=%s", getattr(response, "status_code", ""), session_id[:16])
-            return {}
+            self._raise(ErrorCode.CHECKOUT_UPSTREAM_ERROR, response, "Team 工作区查询")
         return _json(response)
 
     def prepare_setup_intent(self) -> tuple[str, str]:

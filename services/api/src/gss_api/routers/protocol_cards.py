@@ -14,7 +14,7 @@ from uuid import UUID
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
-from gss_contracts import BillingMode, OrderStatus, Plan
+from gss_contracts import BillingMode, OrderStatus, Plan, SubscriptionInfo
 from gss_contracts.errors import ErrorCode
 from gss_core.chatgpt import ChatGPTClient
 from gss_core.config import use_fake_adapters
@@ -110,10 +110,17 @@ def _run(secrets, context, spec, *, card=None, billing=None, read_only=False):
         guard.release()
 
 
-def _cached(order_id: str) -> dict | None:
+def _protocol_order(order_id: str):
     order = store.get_order(order_id)
-    if order is None or order.plan is not Plan.PLUS:
-        raise HTTPException(404, "Plus 订单不存在")
+    if order is None or order.plan not in {Plan.PLUS, Plan.TEAM}:
+        raise HTTPException(404, "协议订单不存在")
+    if order.plan is Plan.TEAM and store.view(order_id).checkout_flow != "protocol":
+        raise HTTPException(409, "此 Team 订单由账单连接器处理，请查询原订单")
+    return order
+
+
+def _cached(order_id: str) -> dict | None:
+    order = _protocol_order(order_id)
     view = store.view(order_id)
     if order.status in {OrderStatus.ACTIVE, OrderStatus.DELIVERED, OrderStatus.FAILED}:
         result = dict(view.protocol_saved_result or {})
@@ -124,25 +131,30 @@ def _cached(order_id: str) -> dict | None:
 
 
 def _context(order_id: str, *, start: bool):
-    order = store.get_order(order_id)
-    if order is None or order.plan is not Plan.PLUS:
-        raise HTTPException(404, "Plus 订单不存在")
+    order = _protocol_order(order_id)
     secrets = vault.get(order_id)
     if secrets is None:
         raise _error(401, ErrorCode.SESSION_EXPIRED, "订单凭证已过期，请重新创建订单")
     context = secrets.saved_card_context
     if context and (not context.get("protocol_flow") or context.get("protocol_kind") != "checkout_v2"):
         raise HTTPException(409, "本订单已开始旧版绑卡流程，请核对原结果；新建订单才使用当前直付协议")
-    if not context and start:
-        if order.status is not OrderStatus.AWAITING_PAYMENT:
+    recover_quote = (not start and order.plan is Plan.TEAM and order.status is OrderStatus.UNKNOWN
+                     and (secrets.team_context or {}).get("quote_recovery_pending") is True)
+    if not context and (start or recover_quote):
+        if start and order.status is not OrderStatus.AWAITING_PAYMENT:
             raise HTTPException(409, "订单已提交，请先查询状态")
         context = {"protocol_flow": True, "protocol_kind": "checkout_v2", "state": "preparing", "request_key": token_bytes(32), "operation_lock": Lock()}
+        if recover_quote:
+            context["creation_recovery"] = True
         secrets.saved_card_context = context
     return order, secrets, store.view(order_id), context
 
 
 def _spec(order, view, secrets, payload=None):
     return {
+        "plan": str(order.plan),
+        "team_terms": view.team_requested_terms.model_dump(exclude_none=True) if view.team_requested_terms else None,
+        "team_context": secrets.team_context,
         "account_id": secrets.account_id, "country": order.billing_country,
         "promo": order.mode.billing_mode is BillingMode.PROMO,
         "promo_code": view.promo_code or "", "promo_campaign_id": view.promo_campaign_id or "",
@@ -166,13 +178,31 @@ async def _apply(order, secrets, view, context: dict, result: dict) -> dict:
     if context.get("account_id"):
         secrets.account_id = context["account_id"]
     result = dict(result)
+    if order.plan is Plan.TEAM:
+        workspace = context.get("team_workspace_id")
+        if workspace:
+            view.team_workspace_id = workspace
+        if "team_quote" in context:
+            view.team_quote = context["team_quote"]
+        if result["state"] == "paid":
+            expected_workspace = (secrets.team_context or {}).get("workspace_id")
+            if (not workspace or workspace != expected_workspace
+                    or context.get("team_subscription_active") is not True):
+                result.update(state="unknown", stage="payment", message="付款结果待核实：尚未确认本单 Team 工作区开通")
+            else:
+                view.subscription = SubscriptionInfo(active=True, channel="protocol", raw_kind="team")
+                view.team_settled_intent_id = context.get("intent_id")
     telemetry = context.get("runtime_telemetry")
     if telemetry is not None and enabled():
         result["telemetry"] = telemetry.summary()
     result["payment_method_id"] = context.get("payment_method_id")
     view.protocol_saved_result = result
     if result["stage"] == "checkout" and result["state"] == "pending":
-        store.update_status(order.id, OrderStatus.AWAITING_PAYMENT)
+        if not context.get("creation_recovery") or context.get("quoted"):
+            context.pop("creation_recovery", None)
+            if secrets.team_context:
+                secrets.team_context.pop("quote_recovery_pending", None)
+            store.update_status(order.id, OrderStatus.AWAITING_PAYMENT)
     if result["stage"] == "payment":
         state = result["state"]
         if state == "paid":
@@ -186,7 +216,8 @@ async def _apply(order, secrets, view, context: dict, result: dict) -> dict:
         elif state == "unknown":
             store.update_status(order.id, OrderStatus.UNKNOWN)
         elif context.get("app_confirmation_started"):
-            store.update_status(order.id, OrderStatus.PAYING)
+            target = OrderStatus.VERIFYING if order.plan is Plan.TEAM and result.get("intent_status") == "succeeded" else OrderStatus.PAYING
+            store.update_status(order.id, target)
     if result["state"] != "paid":
         message = result.get("message")
         # 状态查询若因会话/网络问题失败，不能把上游真实的拒绝原因（blocked、卡被拒）冲掉。
@@ -249,23 +280,26 @@ async def bind_and_pay_protocol(order_id: str, payload: BindProtocolRequest, bac
 @router.get("/{order_id}/bind-and-pay-protocol")
 async def get_bind_protocol_status(order_id: str) -> dict:
     async with _order_locks.setdefault(order_id, asyncio.Lock()):
-        cached = _cached(order_id)
-        if cached:
-            return cached
-        order, secrets, view, context = _context(order_id, start=False)
-        if not context:
-            return {"state": "not_started", "stage": "checkout", "message": "协议流程尚未开始", "order": _to_out(order)}
-        if use_fake_adapters():
-            raise HTTPException(409, "离线模式不会查询真实支付上下文")
-        result = await asyncio.to_thread(_run, secrets, context, _spec(order, view, secrets), read_only=True)
-        return await _apply(order, secrets, view, context, result)
+        return await protocol_status(order_id)
+
+
+async def protocol_status(order_id: str) -> dict:
+    """Read-only reconciliation; the caller holds the order lock."""
+    cached = _cached(order_id)
+    if cached:
+        return cached
+    order, secrets, view, context = _context(order_id, start=False)
+    if not context:
+        return {"state": "not_started", "stage": "checkout", "message": "协议流程尚未开始", "order": _to_out(order)}
+    if use_fake_adapters():
+        raise HTTPException(409, "离线模式不会查询真实支付上下文")
+    result = await asyncio.to_thread(_run, secrets, context, _spec(order, view, secrets), read_only=True)
+    return await _apply(order, secrets, view, context, result)
 
 
 @router.post("/{order_id}/checkout-telemetry", status_code=202)
 async def collect_checkout_telemetry(order_id: str, payload: CheckoutEvents, background_tasks: BackgroundTasks) -> dict:
-    order = store.get_order(order_id)
-    if order is None or order.plan is not Plan.PLUS:
-        raise HTTPException(404, "Plus 订单不存在")
+    order = _protocol_order(order_id)
     view = store.view(order_id)
     secrets = vault.get(order_id)
     final = order.status in {OrderStatus.ACTIVE, OrderStatus.DELIVERED, OrderStatus.FAILED}

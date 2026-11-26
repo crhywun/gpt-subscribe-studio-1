@@ -1,8 +1,4 @@
-"""session 刷新对齐：用账单国出口请求 /api/auth/session，换取与本次 IP 同批次的凭证。
-
-结账地区由出口代理决定，session 本身不绑定国家；刷新是风控缓解措施，
-必须软失败（不阻断结账/支付）。
-"""
+"""建单前的会话刷新。默认尽力刷新，严格模式只在刷新成功后提交结账。"""
 
 from __future__ import annotations
 
@@ -152,8 +148,45 @@ def test_checkout_adapter_refreshes_session_before_create(monkeypatch: pytest.Mo
     )
 
     assert result.checkout_session_id == "cs_test_1"
-    # 刷新必须发生在创建结账之前；刷新失败也不阻断结账。
-    assert stub.calls.index("refresh") < stub.calls.index("create")
+    assert stub.calls == ["refresh", "create", "close"]
+
+
+@pytest.mark.parametrize(("strict", "outcome", "expected_code"), [
+    (True, "ok", None),
+    (True, "missing_cookie", ErrorCode.INVALID_SESSION),
+    (True, "empty_session", ErrorCode.SESSION_EXPIRED),
+    (True, "upstream_error", ErrorCode.CHECKOUT_UPSTREAM_ERROR),
+    (True, "invalid_response", ErrorCode.CHECKOUT_UPSTREAM_ERROR),
+    (True, "transport_error", ErrorCode.CHECKOUT_UPSTREAM_ERROR),
+    (False, "empty_session", None),
+])
+def test_checkout_refresh_requirement(monkeypatch, strict, outcome, expected_code):
+    class Client(_StubCheckoutClient):
+        def refresh_session(self):
+            self.calls.append("refresh")
+            self._refresh_outcome = outcome
+            if outcome == "transport_error":
+                raise TimeoutError("private-fixture-detail")
+            return outcome == "ok"
+
+    stub = Client()
+    monkeypatch.delenv("GSS_CHECKOUT_REQUIRE_FRESH_SESSION", raising=False)
+    if strict:
+        monkeypatch.setenv("GSS_CHECKOUT_REQUIRE_FRESH_SESSION", "true")
+    monkeypatch.setattr(ChatGPTClient, "from_raw_session", lambda *args, **kwargs: stub)
+    request = CheckoutRequest(session="fixture", plan=Plan.PLUS, billing_country="US",
+                              billing_mode=BillingMode.STANDARD)
+    adapter = UpstreamCheckoutAdapter()
+    if expected_code is None:
+        assert asyncio.run(adapter.create_checkout(request)).checkout_session_id == "cs_test_1"
+        assert stub.calls == ["refresh", "create", "close"]
+    else:
+        with pytest.raises(DomainError) as error:
+            asyncio.run(adapter.create_checkout(request))
+        assert error.value.code == expected_code
+        assert error.value.detail == {"stage": "session_preflight", "checkout_submitted": False}
+        assert "private-fixture-detail" not in str(error.value)
+        assert stub.calls == ["refresh", "close"]
 
 
 class _StubPaymentClient:

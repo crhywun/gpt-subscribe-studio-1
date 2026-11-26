@@ -1,4 +1,4 @@
-import type { Plan, TeamOrderInput } from "./api/client";
+import type { Plan, TeamOrderTerms } from "./api/client";
 
 export type Family = "plus" | "team";
 
@@ -41,22 +41,26 @@ export const REGIONS: { code: string; label: string }[] = [
   { code: "ZA", label: "南非" },
 ];
 
-export type TeamDraft = Omit<TeamOrderInput, "plan" | "seat_quantity"> & { seat_quantity: string };
-
-export const EMPTY_TEAM_DRAFT: TeamDraft = {
-  workspace_name: "", seat_quantity: "5", price_interval: "month", billing_country: "",
+export type TeamDraft = Omit<TeamOrderTerms, "plan" | "seat_quantity" | "promo_code"> & {
+  seat_quantity: string;
+  promo_code: string;
 };
 
-export function teamDraftFromInput(input: TeamOrderInput): TeamDraft {
+export const EMPTY_TEAM_DRAFT: TeamDraft = {
+  workspace_name: "", seat_quantity: "5", price_interval: "month", billing_country: "", promo_code: "",
+};
+
+export function teamDraftFromInput(input: TeamOrderTerms): TeamDraft {
   return {
     workspace_name: input.workspace_name,
     seat_quantity: String(input.seat_quantity),
     price_interval: input.price_interval,
     billing_country: input.billing_country,
+    promo_code: input.promo_code ?? "",
   };
 }
 
-export function teamOrderInput(draft: TeamDraft): TeamOrderInput {
+export function teamOrderInput(draft: TeamDraft): TeamOrderTerms {
   const name = draft.workspace_name.trim();
   if (!name || Array.from(name).length > 100) throw new Error("请输入 1 至 100 个字符的工作区名称。");
   const seats = Number(draft.seat_quantity);
@@ -65,9 +69,12 @@ export function teamOrderInput(draft: TeamDraft): TeamOrderInput {
   }
   if (draft.price_interval !== "month" && draft.price_interval !== "year") throw new Error("请选择月付或年付。");
   if (!REGIONS.some(({ code }) => code === draft.billing_country)) throw new Error("请选择账单国家/地区。");
+  const promoCode = draft.promo_code.trim();
+  if (Array.from(promoCode).length > 200) throw new Error("优惠码最多 200 个字符。");
   return {
     plan: "team", workspace_name: name, seat_quantity: seats,
     price_interval: draft.price_interval, billing_country: draft.billing_country,
+    ...(promoCode ? { promo_code: promoCode } : {}),
   };
 }
 
