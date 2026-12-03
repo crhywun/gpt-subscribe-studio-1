@@ -36,6 +36,40 @@ GSS_AUTH_FILE=./config/container-auth.json .venv/bin/python -m gss_api
 
 ---
 
+### 求解服务（solver）
+
+Plus 付款时的 hCaptcha 由独立的求解服务处理，需与 API 一起启动。
+
+```bash
+# 默认端口 8197；需要浏览器参与时用 GSS_CHROME_PATHS 指向 Chrome 可执行文件
+GSS_LLM_SOLVER_PORT=8197 \
+GSS_CHROME_PATHS=/opt/chrome-linux64/chrome \
+python3.12 tools/llm-solver/server.py
+```
+
+- 只依赖 Python 标准库（`ThreadingHTTPServer`）；启用浏览器路径时需另装 Playwright 与 Chrome。
+- API 侧用 `GSS_LLM_SOLVER_URL` 指向它，默认 `http://127.0.0.1:8197`。
+- 用 systemd 常驻：
+
+```ini
+[Unit]
+Description=GSS LLM solver
+After=network.target
+
+[Service]
+Environment=GSS_LLM_SOLVER_PORT=8197
+Environment=GSS_CHROME_PATHS=/opt/chrome-linux64/chrome
+ExecStart=/usr/bin/python3.12 /opt/gss/tools/llm-solver/server.py
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+```
+
+服务不可用时，付款会在 CToken 阶段失败并给出求解错误。
+
+---
+
 ## 配置
 
 | 变量 | 说明 |
