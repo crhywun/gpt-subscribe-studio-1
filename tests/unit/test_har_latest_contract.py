@@ -14,8 +14,8 @@ def test_sdk_build_is_independent_of_the_device():
     first = DeviceProfile.random(country="PH", seed="first")
     second = DeviceProfile.random(country="PH", seed="second")
     assert first.fingerprint_id != second.fingerprint_id
-    assert first._js_hash() == second._js_hash() == "334e88f07c"
-    assert "stripe.js/334e88f07c; stripe-js-v3/334e88f07c" in first.payment_user_agent()
+    assert first._js_hash() == second._js_hash() == "01fea00c60"
+    assert "stripe.js/01fea00c60; stripe-js-v3/01fea00c60" in first.payment_user_agent()
 
 
 def test_emitted_configuration_uses_current_quote_and_recorded_browser():
@@ -37,7 +37,7 @@ def test_emitted_configuration_uses_current_quote_and_recorded_browser():
     options = [event for event in events if "options-amount" in event]
     assert options and all(event["options-amount"] == "49107" for event in options)
     assert all(event["options-currency"] == "php" for event in options)
-    assert {event["version"] for event in events if "version" in event} == {"334e88f07c", "3"}
+    assert {event["version"] for event in events if "version" in event} == {"01fea00c60", "3"}
 
 
 def test_schema_defaults_are_not_added_to_another_event_type(monkeypatch):

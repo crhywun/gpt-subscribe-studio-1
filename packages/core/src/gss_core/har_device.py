@@ -28,6 +28,7 @@ import sys
 
 from .countries import timezone_for
 from .session_fingerprint import chromium_ua, fingerprint_os
+from .browser_identity import browser_transport, complete_browser_identity
 
 # Chrome releases around the capture (Oct 2026).  Each entry is a real
 # versionhistory.googleapis.com build string; the flow only needs a coherent
@@ -189,59 +190,55 @@ class DeviceProfile:
     created_at: float = field(default_factory=time.time)
     recorded_client_hints: Optional[Dict[str, str]] = None
     recorded_accept_language: str = ""
+    avail_w: int = 0
+    viewport_w: int = 0
+    viewport_h: int = 0
+    max_touch_points: int = 0
+    color_depth: int = 24
+    pixel_depth: int = 24
 
     def with_session_fingerprint(self, fingerprint: Dict[str, Any]) -> "DeviceProfile":
-        """Overlay recorded browser values while preserving this checkout's IDs."""
+        """Overlay one Session identity, including TLS; retain checkout identifiers."""
         if not fingerprint:
             return self
-        changes: Dict[str, Any] = {}
-        ua = str(fingerprint.get("ua") or "")
-        platform = str(fingerprint.get("platform") or "")
-        if ua or platform:
-            os_key = fingerprint_os(ua or self.ua, platform)
-            defaults = _OS_PROFILES[os_key]
-            changes.update(os_key=os_key, platform=defaults["platform"],
-                           os_label=defaults["os_label"], ch_platform=defaults["ch_platform"],
-                           ch_arch=defaults["arch"], ch_bitness=defaults["bitness"],
-                           ch_platform_version="")
-        if ua:
-            changes["ua"] = ua
-            version = re.search(r"(?:Chrome|Chromium)/([\d.]+)", ua)
-            if version:
-                build = version.group(1)
-                changes.update(chrome_build=build, chrome_major=build.split(".", 1)[0])
-            elif not chromium_ua(ua):
-                changes["recorded_client_hints"] = {}
-        for key in ("platform", "locale", "timezone", "screen_w", "screen_h", "avail_h",
-                    "dpr", "cores", "memory", "canvas", "audio"):
-            if key in fingerprint:
-                changes[key] = fingerprint[key]
-        if "screen_h" in changes and "avail_h" not in changes:
-            changes["avail_h"] = min(self.avail_h, changes["screen_h"])
-        if "timezone" in changes:
-            changes["timezone_offset_min"] = _offset_minutes(changes["timezone"])
-        if "languages" in fingerprint:
-            languages = fingerprint["languages"]
-            changes["languages"] = ",".join(languages) if isinstance(languages, list) else str(languages)
-        if "accept_language" in fingerprint:
-            changes["recorded_accept_language"] = str(fingerprint["accept_language"])
-        if "client_hints" in fingerprint:
-            hints = dict(fingerprint["client_hints"])
-            changes["recorded_client_hints"] = hints
-            for header, key in (("sec-ch-ua-platform", "ch_platform"),
-                                ("sec-ch-ua-platform-version", "ch_platform_version"),
-                                ("sec-ch-ua-arch", "ch_arch"), ("sec-ch-ua-bitness", "ch_bitness")):
-                if header in hints:
-                    changes[key] = hints[header] if key == "ch_platform" else hints[header].strip('"')
+        identity = complete_browser_identity(fingerprint, self.browser_identity())
+        transport = browser_transport(identity)
+        os_key = fingerprint_os(identity["ua"], identity["platform"])
+        defaults = _OS_PROFILES[os_key]
+        hints = identity["client_hints"]
+        version = re.search(r"(?:Chrome|Chromium|Firefox)/([\d.]+)", identity["ua"])
+        changes: Dict[str, Any] = {
+            "os_key": os_key, "os_label": identity["platform_label"],
+            "impersonate": transport["impersonate"], "chrome_major": str(transport["major"]),
+            "chrome_build": version.group(1) if version else str(transport["major"]),
+            "ch_platform": hints.get("sec-ch-ua-platform", defaults["ch_platform"]),
+            "ch_platform_version": str(hints.get("sec-ch-ua-platform-version", "")).strip('"'),
+            "ch_arch": hints.get("sec-ch-ua-arch", defaults["arch"]),
+            "ch_bitness": hints.get("sec-ch-ua-bitness", defaults["bitness"]),
+            "recorded_client_hints": dict(hints),
+            "recorded_accept_language": identity["accept_language"],
+            "languages": ",".join(identity["languages"]),
+            "timezone_offset_min": _offset_minutes(identity["timezone"]),
+        }
+        for key in ("ua", "platform", "locale", "timezone", "screen_w", "screen_h", "avail_w", "avail_h",
+                    "viewport_w", "viewport_h", "dpr", "cores", "memory", "canvas", "audio",
+                    "max_touch_points", "color_depth", "pixel_depth"):
+            if key in identity:
+                changes[key] = identity[key]
         return replace(self, **changes)
 
     def browser_identity(self) -> Dict[str, Any]:
-        """Browser values only; checkout IDs never become session metadata."""
+        """Browser values only; checkout IDs never become Session metadata."""
         return {
-            "ua": self.ua, "platform": self.platform, "locale": self.locale,
-            "languages": [value for value in self.languages.split(",") if value],
+            "ua": self.ua, "platform": self.platform, "platform_label": self.os_label,
+            "locale": self.locale, "languages": [value for value in self.languages.split(",") if value],
             "timezone": self.timezone, "screen_w": self.screen_w, "screen_h": self.screen_h,
-            "avail_h": self.avail_h, "dpr": self.dpr, "cores": self.cores, "memory": self.memory,
+            "avail_w": self.avail_w or self.screen_w, "avail_h": self.avail_h,
+            "viewport_w": self.viewport_w or min(self.screen_w, 1280),
+            "viewport_h": self.viewport_h or min(self.avail_h, 900),
+            "dpr": self.dpr, "cores": self.cores, "memory": self.memory,
+            "max_touch_points": self.max_touch_points, "color_depth": self.color_depth,
+            "pixel_depth": self.pixel_depth,
             "accept_language": self.accept_language(), "client_hints": self.client_hint_headers(),
         }
 
@@ -649,12 +646,16 @@ def g_state_cookie(profile: DeviceProfile) -> str:
 
 
 def oai_telemetry_header(elapsed_ms: Optional[float] = None) -> str:
-    """`oai-telemetry` as observed: ``[1,null]`` before the form is used and a
-    timing vector after the payment attempt."""
+    """`oai-telemetry` as observed on the confirm request.
+
+    2026-11-30 capture #1182: ``[1,127.59999999403954,7,62,2,2,0,129]``
+    — a timing vector whose 2nd and 8th elements track the same elapsed
+    seconds. The middle integers vary per sample; keep the captured shape.
+    """
     if elapsed_ms is None:
         return "[1,null]"
     seconds = max(0.1, float(elapsed_ms) / 1000.0)
-    return f"[1,{seconds:.1f},20,473,3,2,0,{int(seconds)}]"
+    return f"[1,{seconds:.11f},7,62,2,2,0,{int(seconds) + 1}]"
 
 
 __all__ = ["DeviceProfile", "g_state_cookie", "oai_telemetry_header"]

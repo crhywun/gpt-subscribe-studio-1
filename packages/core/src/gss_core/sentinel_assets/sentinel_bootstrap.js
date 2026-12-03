@@ -1,5 +1,5 @@
 // sentinel_bootstrap.js — 在加载真·sdk.js 之前铺好浏览器环境 shim。
-// 只提供 sdk.js 实际会读到的对象/方法，值对齐 Edge 150 / zh-CN。
+// Browser values come from the session snapshot injected by sentinel_bridge.js.
 (function () {
   "use strict";
   var g = globalThis;
@@ -63,39 +63,104 @@
   g.top = g;
   g.parent = g;
 
-  // ---- Date 覆写：输出与当前出口国家一致的时区 ----
+  // ---- Per-VM timezone: shared Node daemons keep each session independent ----
+  var _timezone = g.__TIMEZONE__ || "America/Chicago";
+  var _NativeDate = Date;
+  var _DateTimeFormat = Intl.DateTimeFormat;
+  var _zoneFormatter = new _DateTimeFormat("en-US", {
+    timeZone: _timezone,
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23"
+  });
+  function timezoneOffset(date) {
+    if (!Number.isFinite(date.getTime())) return NaN;
+    var parts = _zoneFormatter.formatToParts(date).reduce(function (out, part) {
+      if (part.type !== "literal") out[part.type] = Number(part.value);
+      return out;
+    }, {});
+    var localAsUtc = Date.UTC(parts.year, parts.month - 1, parts.day,
+      parts.hour, parts.minute, parts.second);
+    return Math.round((date.getTime() - localAsUtc) / 60000);
+  }
+  function localDate(date) { return new Date(date.getTime() - timezoneOffset(date) * 60000); }
+  Date.prototype.getTimezoneOffset = function () { return timezoneOffset(this); };
+  ["FullYear", "Month", "Date", "Day", "Hours", "Minutes", "Seconds", "Milliseconds"].forEach(function (field) {
+    Date.prototype["get" + field] = function () { return localDate(this)["getUTC" + field](); };
+  });
+  Date.prototype.getYear = function () { return this.getFullYear() - 1900; };
   var _DateToString = Date.prototype.toString;
   Date.prototype.toString = function () {
-    try {
-      var timezone = g.__TIMEZONE__ || "America/Chicago";
-      var source = new Date(this.getTime());
-      var parts = new Intl.DateTimeFormat("en-US", {
-        timeZone: timezone,
-        year: "numeric", month: "2-digit", day: "2-digit",
-        hour: "2-digit", minute: "2-digit", second: "2-digit",
-        hourCycle: "h23"
-      }).formatToParts(source).reduce(function (out, part) {
-        if (part.type !== "literal") out[part.type] = Number(part.value);
-        return out;
-      }, {});
-      var localAsUtc = Date.UTC(
-        parts.year, parts.month - 1, parts.day,
-        parts.hour, parts.minute, parts.second
-      );
-      var offsetMinutes = Math.round((localAsUtc - source.getTime()) / 60000);
-      var d = new Date(source.getTime() + offsetMinutes * 60000);
-      var wd = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][d.getUTCDay()];
-      var mo = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][d.getUTCMonth()];
-      function p(n) { return (n < 10 ? "0" : "") + n; }
-      var sign = offsetMinutes >= 0 ? "+" : "-";
-      var offset = Math.abs(offsetMinutes);
-      return wd + " " + mo + " " + p(d.getUTCDate()) + " " + d.getUTCFullYear() +
-        " " + p(d.getUTCHours()) + ":" + p(d.getUTCMinutes()) + ":" + p(d.getUTCSeconds()) +
-        " GMT" + sign + p(Math.floor(offset / 60)) + p(offset % 60) + " (" + timezone + ")";
-    } catch (e) {
-      return _DateToString.call(this);
-    }
+    if (!Number.isFinite(this.getTime())) return _DateToString.call(this);
+    var offsetMinutes = -timezoneOffset(this);
+    var d = localDate(this);
+    var wd = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][d.getUTCDay()];
+    var mo = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][d.getUTCMonth()];
+    function p(n) { return (n < 10 ? "0" : "") + n; }
+    var sign = offsetMinutes >= 0 ? "+" : "-";
+    var offset = Math.abs(offsetMinutes);
+    return wd + " " + mo + " " + p(d.getUTCDate()) + " " + d.getUTCFullYear() +
+      " " + p(d.getUTCHours()) + ":" + p(d.getUTCMinutes()) + ":" + p(d.getUTCSeconds()) +
+      " GMT" + sign + p(Math.floor(offset / 60)) + p(offset % 60) + " (" + _timezone + ")";
   };
+  Date.prototype.toDateString = function () { return this.toString().split(" ").slice(0, 4).join(" "); };
+  Date.prototype.toTimeString = function () {
+    return Number.isFinite(this.getTime()) ? this.toString().split(" ").slice(4).join(" ") : "Invalid Date";
+  };
+  ["toLocaleString", "toLocaleDateString", "toLocaleTimeString"].forEach(function (name) {
+    var original = Date.prototype[name];
+    Date.prototype[name] = function (locales, options) {
+      return original.call(this, locales === undefined ? g.__LANGUAGE__ : locales,
+        Object.assign({ timeZone: _timezone }, options || {}));
+    };
+  });
+  function IdentityDateTimeFormat(locales, options) {
+    return new _DateTimeFormat(locales === undefined ? g.__LANGUAGE__ : locales,
+      Object.assign({ timeZone: _timezone }, options || {}));
+  }
+  Object.setPrototypeOf(IdentityDateTimeFormat, _DateTimeFormat);
+  IdentityDateTimeFormat.prototype = _DateTimeFormat.prototype;
+  Intl.DateTimeFormat = IdentityDateTimeFormat;
+  function fromLocalTime(wallTime) {
+    if (!Number.isFinite(wallTime)) return NaN;
+    var guess = wallTime;
+    var previous;
+    for (var i = 0; i < 4; i++) {
+      var next = wallTime + timezoneOffset(new _NativeDate(guess)) * 60000;
+      if (next === guess) return next;
+      // A skipped DST wall time advances by the gap, matching browser Date.
+      if (next === previous) return Math.max(next, guess);
+      previous = guess;
+      guess = next;
+    }
+    return guess;
+  }
+  function parseDate(value) {
+    var text = String(value);
+    // ISO dates without a time are UTC; ISO date-times without a zone are local.
+    if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(text)) {
+      return fromLocalTime(_NativeDate.parse(text + "Z"));
+    }
+    return _NativeDate.parse(text);
+  }
+  function IdentityDate() {
+    if (!new.target) return new _NativeDate().toString();
+    var args = Array.prototype.slice.call(arguments);
+    if (args.length >= 2) args = [fromLocalTime(_NativeDate.UTC.apply(_NativeDate, args))];
+    else if (args.length === 1 && typeof args[0] === "string") args = [parseDate(args[0])];
+    return Reflect.construct(_NativeDate, args, new.target === IdentityDate ? _NativeDate : new.target);
+  }
+  Object.setPrototypeOf(IdentityDate, _NativeDate);
+  IdentityDate.prototype = _NativeDate.prototype;
+  IdentityDate.parse = parseDate;
+  Object.defineProperty(IdentityDate.prototype, "constructor", { value: IdentityDate, writable: true, configurable: true });
+  ["FullYear", "Month", "Date", "Hours", "Minutes", "Seconds", "Milliseconds"].forEach(function (field) {
+    Date.prototype["set" + field] = function () {
+      var local = localDate(this);
+      local["setUTC" + field].apply(local, arguments);
+      return this.setTime(fromLocalTime(local.getTime()));
+    };
+  });
+  g.Date = IdentityDate;
 
   // ---- 构造原生方法：toString() 返回 "function name() { [native code] }" ----
   function nativeFn(name) {
@@ -131,13 +196,13 @@
   navigator.platform = (g.__PLATFORM__ || "Win32");
   navigator.product = "Gecko";
   navigator.productSub = "20030107";
-  navigator.vendor = "Google Inc.";
+  navigator.vendor = g.__BROWSER_FAMILY__ === "firefox" ? "" : "Google Inc.";
   navigator.vendorSub = "";
   navigator.language = g.__LANGUAGE__ || "en-US";
-  navigator.languages = g.__LANGUAGES__ || [navigator.language, "en-US", "en"];
+  navigator.languages = (g.__LANGUAGES__ || [navigator.language]).slice();
   navigator.hardwareConcurrency = g.__CORES__;
-  navigator.deviceMemory = 8;
-  navigator.maxTouchPoints = 0;
+  navigator.deviceMemory = g.__MEMORY__ === undefined ? 8 : g.__MEMORY__;
+  navigator.maxTouchPoints = g.__MAX_TOUCH__ === undefined ? 0 : g.__MAX_TOUCH__;
   navigator.doNotTrack = null;
   // 常见 WebAPI 子对象 (collector_dx 会探测)
   var noop = function () {};
@@ -154,10 +219,27 @@
   navigator.locks = { request: noopPromise, query: function () { return Promise.resolve({ held: [], pending: [] }); } };
   navigator.mediaCapabilities = { decodingInfo: function () { return Promise.resolve({ supported: true, smooth: true, powerEfficient: true }); } };
   (function () {
-    var m = String(g.__UA__ || "").match(/Chrome\/(\d+)\./);
-    var ver = m ? m[1] : "136";
-    var plat = (g.__PLATFORM_LABEL__ || "Windows");
-    navigator.userAgentData = { brands: [{ brand: "Google Chrome", version: ver }, { brand: "Chromium", version: ver }, { brand: "Not.A/Brand", version: "99" }], mobile: false, platform: plat, getHighEntropyValues: function () { return Promise.resolve({ platform: plat, platformVersion: (plat === "Windows" ? "10.0.0" : (plat === "macOS" ? "14.6.1" : "")), fullVersionList: [{ brand: "Google Chrome", version: ver }, { brand: "Chromium", version: ver }, { brand: "Not.A/Brand", version: "99" }] }); } };
+    var metadata = g.__USER_AGENT_METADATA__ || {};
+    if (!Object.keys(metadata).length) return;
+    function copy(value) { return JSON.parse(JSON.stringify(value)); }
+    function lowEntropy() {
+      var result = {};
+      ["brands", "mobile", "platform"].forEach(function (key) {
+        if (metadata[key] !== undefined) result[key] = copy(metadata[key]);
+      });
+      return result;
+    }
+    navigator.userAgentData = Object.assign(lowEntropy(), {
+      toJSON: lowEntropy,
+      getHighEntropyValues: function (hints) {
+        var result = lowEntropy();
+        (hints || []).forEach(function (key) {
+          var source = key === "uaFullVersion" ? "fullVersion" : key;
+          if (metadata[source] !== undefined) result[key] = copy(metadata[source]);
+        });
+        return Promise.resolve(result);
+      }
+    });
   })();
   navigator.scheduling = { isInputPending: function () { return false; } };
   navigator.ink = { requestPresenter: noopPromise };
@@ -174,13 +256,15 @@
 
   // ---- screen ----
   g.screen = {
-    width: (g.__SCREEN_W__ || 1920), height: (g.__SCREEN_H__ || 1080), availWidth: (g.__SCREEN_W__ || 1920), availHeight: (g.__AVAIL_H__ || (((g.__SCREEN_W__ || 1920)) - 48)),
-    colorDepth: 24, pixelDepth: 24, availLeft: 0, availTop: 0
+    width: (g.__SCREEN_W__ || 1920), height: (g.__SCREEN_H__ || 1080),
+    availWidth: (g.__AVAIL_W__ || g.__SCREEN_W__ || 1920),
+    availHeight: (g.__AVAIL_H__ || ((g.__SCREEN_H__ || 1080) - 48)),
+    colorDepth: g.__COLOR_DEPTH__ || 24, pixelDepth: g.__PIXEL_DEPTH__ || 24, availLeft: 0, availTop: 0
   };
-  g.innerWidth = (g.__SCREEN_W__ || 1920); g.innerHeight = (g.__AVAIL_H__ || (((g.__SCREEN_W__ || 1920)) - 48));
-  g.outerWidth = (g.__SCREEN_W__ || 1920); g.outerHeight = (g.__AVAIL_H__ || (((g.__SCREEN_W__ || 1920)) - 48));
-  g.devicePixelRatio = 1;
-  g.navigator.maxTouchPoints = (g.__MAX_TOUCH__ || 0);
+  g.innerWidth = g.__VIEWPORT_W__ || g.screen.availWidth;
+  g.innerHeight = g.__VIEWPORT_H__ || g.screen.availHeight;
+  g.outerWidth = g.screen.width; g.outerHeight = g.screen.availHeight;
+  g.devicePixelRatio = g.__DPR__ === undefined ? 1 : g.__DPR__;
 
   // ---- history / location ----
   // collector 会记录当前页 URL 作为指纹熵。真实注册流在 /about-you 页触发 create_account
@@ -358,11 +442,11 @@
   if (typeof g.console === "undefined") g.console = { log: function () {}, warn: function () {}, error: function () {} };
 
   // ---- 更多 collector_dx 常见探测对象 ----
-  g.chrome = { runtime: { id: undefined, connect: function () {}, sendMessage: function () {} }, csi: function () { return {}; }, loadTimes: function () { return {}; } };
+  if (g.__BROWSER_FAMILY__ !== "firefox") g.chrome = { runtime: { id: undefined, connect: function () {}, sendMessage: function () {} }, csi: function () { return {}; }, loadTimes: function () { return {}; } };
   g.caches = { open: function () { return Promise.resolve({ match: function () { return Promise.resolve(); } }); }, keys: function () { return Promise.resolve([]); }, has: function () { return Promise.resolve(false); }, match: function () { return Promise.resolve(); } };
   g.indexedDB = { open: function () { return { result: null, onerror: null, onsuccess: null }; }, databases: function () { return Promise.resolve([]); } };
   g.speechSynthesis = { getVoices: function () { return []; }, speak: function () {}, cancel: function () {}, pause: function () {}, resume: function () {} };
-  g.visualViewport = { width: 1920, height: 945, offsetLeft: 0, offsetTop: 0, scale: 1, pageLeft: 0, pageTop: 0, addEventListener: function () {} };
+  g.visualViewport = { width: g.innerWidth, height: g.innerHeight, offsetLeft: 0, offsetTop: 0, scale: 1, pageLeft: 0, pageTop: 0, addEventListener: function () {} };
   g.origin = "https://auth.openai.com";
   g.isSecureContext = true;
   g.crossOriginIsolated = false;

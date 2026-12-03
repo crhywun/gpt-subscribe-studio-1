@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import gzip
 import json
+import logging
 import random
 import time
 import urllib.parse
@@ -97,6 +98,8 @@ class TelemetryContext:
     country: str = ""
     customer_id: str = ""
     hcaptcha_token: str = ""
+    captcha_ekey: str = ""
+    site_key: str = ""
     page_url: str = "https://chatgpt.com/"
     started_at: float = field(default_factory=time.time)
     actor: Dict[str, str] = field(default_factory=dict, repr=False)
@@ -113,6 +116,16 @@ class StripeTelemetry:
         self._cursor = 0
         self._tick = 0.0
         self.registered = False
+        # r.stripe.com/b 送达观测：任何静默丢弃都在 flush 汇总里可见。
+        self.delivery = {"posts_ok": 0, "posts_failed": 0, "status_counts": {},
+                         "deadline_exhausted": False, "aborted_after_failures": False,
+                         "last_error_type": None}
+        self._group_sent = 0
+        self._last_created = -1.0
+        self._event_seq = 0
+        import threading as _threading
+        self._emit_lock = _threading.RLock()
+        self._background_thread = None
         self.guid = ctx.device.guid
         self.muid = ctx.device.muid
         self.sid = ctx.device.sid
@@ -242,11 +255,11 @@ class StripeTelemetry:
     # ── js.stripe.com / m.stripe.network asset loads ───────────────
     ASSETS = (
         ("https://js.stripe.com/basil/stripe.js", "https://chatgpt.com/"),
-        ("https://js.stripe.com/v3/controller-with-preconnect-aaa82383600f40249fd1931c20e2df23.html",
+        ("https://js.stripe.com/v3/controller-with-preconnect-383201c9026508c5e8da5b2767322cfb.html",
          "https://chatgpt.com/"),
-        ("https://js.stripe.com/v3/fingerprinted/js/shared-7aaeb02320f7b259f99fcb22c093f0f5.js",
-         "https://js.stripe.com/v3/controller-with-preconnect-aaa82383600f40249fd1931c20e2df23.html"),
-        ("https://js.stripe.com/v3/hcaptcha-invisible-cd8f1521e69d2758c2c76ef4dad27aab.html",
+        ("https://js.stripe.com/v3/fingerprinted/js/shared-4207ab3ac02a80504efdb2b7eb870a01.js",
+         "https://js.stripe.com/v3/controller-with-preconnect-383201c9026508c5e8da5b2767322cfb.html"),
+        ("https://js.stripe.com/v3/hcaptcha-invisible-c880fda7111a96c9ec3904032b8ce4d1.html",
          "https://js.stripe.com/"),
         ("https://m.stripe.network/inner.html", "https://js.stripe.com/"),
         ("https://js.stripe.com/v3/m-outer-0edadf75b42c6ef7240c043f3272f3f9.html", "https://chatgpt.com/"),
@@ -286,15 +299,28 @@ class StripeTelemetry:
         }
         return json.dumps(payload, separators=(",", ":"))
 
+    def _event_count(self) -> int:
+        """The SDK's monotonically increasing per-page event counter."""
+        self._event_seq += 1
+        return self._event_seq
+
     def _tokens(self) -> Dict[str, str]:
         d = self.device
         c = self.ctx
-        self._tick += random.uniform(0.05, 0.6)
+        # 时间轴按 11-26 抓包密度拉伸：开屏 burst → 中段稀疏 → 尾段密集（~100s 跨度）。
+        # Radar 交叉比对 created 曲线、timeline、time_on_page；秒级 burst 是非人类信号。
+        group = self._group_sent
+        self._group_sent += 1
+        schedule = _created_schedule()
+        created_s = schedule[min(group, len(schedule) - 1)] + random.uniform(-0.15, 0.15)
+        created_s = max(created_s, self._last_created + 0.05)
+        self._last_created = created_s
         return {
-            "{{created}}": str(int((c.started_at + self._tick) * 1000)),
+            "{{created}}": str(int((c.started_at + created_s) * 1000)),
             "{{event_id}}": str(uuid.uuid4()),
             "{{uuid}}": str(uuid.uuid4()),
             "{{hex32}}": _hex(16),
+            "{{event_count}}": str(self._event_count()),
             "{{key}}": c.key,
             "{{stripe_js_id}}": d.stripe_js_id,
             "{{elements_session_id}}": d.elements_session_id,
@@ -304,10 +330,17 @@ class StripeTelemetry:
             "{{element_id}}": d.element_ids["payment"],
             "{{element_ids}}": json.dumps(list(d.element_ids.values()), separators=(",", ":")),
             "{{timeline}}": self._timeline(),
+            "{{time_origin}}": str(int((self.ctx.started_at - random.uniform(1.0, 4.0)) * 1000)),
             "{{payment_user_agent}}": d.payment_user_agent(),
             "{{customer_id}}": c.customer_id,
             "{{email}}": c.email,
             "{{hcaptcha_token}}": c.hcaptcha_token,
+            "{{captcha_ekey}}": getattr(c, "captcha_ekey", "") or "",
+            "{{site_key}}": str(getattr(c, "site_key", "") or ""),
+            "{{team_id}}": f"t_{random.randint(0, 9)}",
+            "{{merchant}}": "acct_1HOrSwC6h1nxGoI3",
+            "{{cdn_name}}": random.choice(("Cloudfront", "Cloudflare", "Akamai")),
+            "{{cdn_pop}}": random.choice(("NRT", "SIN", "HKG", "LAX", "SJC", "SEA")),
             "{{os}}": d.os_label,
             "{{browser}}": d.browser_family,
             "{{version}}": d._js_hash(),
@@ -323,6 +356,7 @@ class StripeTelemetry:
             "{{ip}}": "",
             "{{controller_load_time}}": str(int((c.started_at - random.uniform(0.2, 2.0)) * 1000)),
             "{{deploy_ms}}": str(random.randint(40, 260)),
+            "{{experiments_in_treatment}}": _experiments_in_treatment(),
         }
 
     def _materialise(self, value: Any, tokens: Dict[str, str]) -> Any:
@@ -371,39 +405,129 @@ class StripeTelemetry:
 
     def emit_through(self, limit: int) -> int:
         """Flush every captured event whose POST happened at or before `limit`."""
+        with self._emit_lock:
+            return self._emit_through_locked(limit)
+
+    def _emit_through_locked(self, limit: int) -> int:
         sent = 0
         failures = 0
         while True:
             if self.deadline and time.time() > self.deadline:
-                # Out of budget: drop the remaining events, keep the payment path.
-                self._cursor = len(_catalog()["sequence"])
+                # Out of budget: pause here; settle-time retry resumes from this
+                # cursor instead of permanently discarding the remaining events.
+                self.delivery["deadline_exhausted"] = True
+                logging.getLogger("gss.har_telemetry").warning(
+                    "r_stripe_emit_stop reason=deadline sent_posts=%d cursor=%d/%d",
+                    self.sent_posts, self._cursor, len(_catalog()["sequence"]))
                 return sent
             if failures >= 3:
                 # A dead r.stripe.com must not add 88 timeouts to the payment.
-                self._cursor = len(_catalog()["sequence"])
+                # Cursor is kept so post-settle retries can resume delivery.
+                self.delivery["aborted_after_failures"] = True
+                logging.getLogger("gss.har_telemetry").warning(
+                    "r_stripe_emit_stop reason=post_failures sent_posts=%d cursor=%d/%d last_err=%s",
+                    self.sent_posts, self._cursor, len(_catalog()["sequence"]), d["last_error_type"] if (d := self.delivery) else None)
                 return sent
             events = self._next_post_group(limit)
             if not events:
                 return sent
             tokens = self._tokens()
             materialised = [self._materialise(event, tokens) for event in events]
+            # merchant/modern_merchant_key 语义是 Stripe acct_...，catalog 自带
+            # （11-14 抓包商户分布）；ctx.account_id 是 ChatGPT 账号 id，禁止注入。
+            for item in materialised:
+                item.setdefault("modern_merchant_key", "true")
             body = urllib.parse.urlencode({
                 "client_id": "stripe-js",
                 "num_requests": str(len(materialised)),
                 "events": json.dumps(materialised, separators=(",", ":")),
             })
+            # Release this batch's temporary data before waiting for HTTP I/O.
+            # This is not evidence of the cause of a process-level OOM.
+            group_events = len(materialised)
+            del materialised, events, tokens
             try:
-                self.http.post(f"{R_STRIPE}/b", content=body,
-                               headers=self.device.stripe_headers(), timeout=10.0)
+                response = self.http.post(f"{R_STRIPE}/b", content=body,
+                                          headers=self.device.stripe_headers(), timeout=10.0)
+                status = int(getattr(response, "status_code", 0) or 0)
                 failures = 0
-            except Exception:  # noqa: BLE001
+                self.delivery["posts_ok"] += 1
+                self.delivery.setdefault("status_counts", {})[str(status)] = \
+                    self.delivery["status_counts"].get(str(status), 0) + 1
+            except Exception as exc:  # noqa: BLE001
                 failures += 1
+                self.delivery["posts_failed"] += 1
+                self.delivery["last_error_type"] = type(exc).__name__
+            del body
             self.sent_posts += 1
-            self.sent_events += len(materialised)
-            sent += len(materialised)
+            self.sent_events += group_events
+            sent += group_events
+
+    def start_background_to(self, limit: int, *, http_factory=None) -> "threading.Thread":
+        """Background thread advancing telemetry to `limit`, mirroring the real
+        SDK where beacons stream while the buyer fills the form.
+
+        http_factory: optional zero-arg callable returning a fresh HTTP session
+        owned by this thread. Sharing the engine's session with the main thread
+        races engine.close() and kills delivery mid-stream (SessionClosed).
+        """
+        import threading
+
+        def run():
+            http = None
+            try:
+                if http_factory is not None:
+                    http = http_factory()
+                    self.http = http
+                self.emit_through(limit)
+            except Exception:  # noqa: BLE001 - telemetry must never break payment
+                pass
+            finally:
+                self._log_delivery()
+                if http is not None:
+                    try:
+                        http.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+        thread = threading.Thread(target=run, name="gss-radar-warmup", daemon=True)
+        self._background_thread = thread
+        thread.start()
+        return thread
+
+    def wait_until(self, limit: int, *, min_seconds: float = 0.0, timeout: float = 30.0) -> Dict[str, int]:
+        """Wait until the cursor reaches `limit`; honour min_seconds as a floor.
+        Never blocks longer than timeout; returns delivery stats for logging."""
+        deadline = time.monotonic() + timeout
+        floor = time.monotonic() + min_seconds
+        while time.monotonic() < deadline:
+            if self._cursor >= limit and time.monotonic() >= floor:
+                break
+            time.sleep(0.1)
+        return dict(self.delivery)
+
+    def _background_done(self, limit: int) -> bool:
+        return self._cursor >= limit
+
+    def join_background(self, timeout: float = 90.0) -> None:
+        """Wait for the warmup thread to finish before main-thread emits."""
+        thread = self._background_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+        self._background_thread = None
 
     def flush(self) -> int:
-        return self.emit_through(10 ** 9)
+        sent = self.emit_through(10 ** 9)
+        self._log_delivery(sent)
+        return sent
+
+    def _log_delivery(self, sent_events: int = 0) -> None:
+        d = self.delivery
+        logging.getLogger("gss.har_telemetry").info(
+            "r_stripe_delivery posts_ok=%s posts_failed=%s statuses=%s aborted=%s deadline=%s last_error=%s events=%s cursor=%d/%d",
+            d["posts_ok"], d["posts_failed"], json.dumps(d["status_counts"], sort_keys=True),
+            d["aborted_after_failures"], d["deadline_exhausted"], d["last_error_type"],
+            sent_events, self._cursor, len(_catalog()["sequence"]))
 
     # ── ChatGPT statsig register ───────────────────────────────────
     def _ces_user(self) -> Dict[str, Any]:
@@ -490,6 +614,43 @@ class StripeTelemetry:
                         headers=headers, timeout=15.0)
         except Exception:  # noqa: BLE001
             pass
+
+
+
+# 11-26 HAR 实测 r.stripe.com/b POST 相对秒表（78 组）+ 尾 11 组 +9s 均匀补齐：
+# 开屏 burst（0-10s 39 条）→ 中段稀疏（58s 空窗）→ 尾段密集（70-97.5s 29 条）。
+_CREATED_SCHEDULE_S = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2, 0.2, 0.2, 0.2, 0.2, 0.48, 0.48, 0.48, 0.48, 0.48, 0.64, 0.64, 0.64, 0.64, 0.64, 0.66, 0.66, 0.66, 0.66, 0.66, 0.74, 0.74, 0.74, 0.74, 0.74, 0.95, 0.97, 0.97, 0.97, 0.97, 0.97, 0.97, 0.97, 0.97, 0.97, 0.97, 1.01, 1.01, 1.01, 1.01, 1.18, 1.18, 1.18, 1.18, 1.18, 1.18, 1.39, 1.39, 1.39, 1.39, 1.39, 1.39, 1.39, 1.39, 1.41, 1.41, 1.41, 1.41, 1.41, 1.48, 1.48, 1.48, 1.48, 1.6, 1.6, 1.6, 1.6, 1.6, 1.61, 1.61, 1.61, 1.61, 1.61, 1.8, 1.8, 1.8, 1.8, 1.8, 1.82, 1.82, 1.82, 1.82, 1.82, 1.98, 1.98, 1.98, 1.98, 1.99, 1.99, 1.99, 1.99, 2.02, 2.02, 2.02, 2.23, 2.23, 2.23, 2.23, 2.23, 2.23, 2.23, 2.23, 2.23, 2.23, 2.43, 2.43, 2.43, 2.45, 2.45, 2.45, 2.45, 2.45, 2.47, 2.47, 2.47, 2.47, 2.47, 2.85, 2.85, 2.85, 2.85, 2.85, 2.85, 2.85, 3.77, 3.77, 3.77, 3.77, 3.77, 3.85, 4.15, 4.15, 5.16, 6.97, 51.68, 51.68, 51.68, 51.68, 51.7, 53.25, 53.25, 53.25, 53.26, 55.66, 56.17, 56.17, 56.17, 56.17, 56.17, 56.25, 56.25, 56.25, 56.25, 56.25, 56.37, 56.37, 56.37, 56.37, 56.37, 56.37, 56.56, 56.56, 56.56, 56.56, 56.56, 56.68, 56.68, 56.68, 56.68, 56.68, 57.14, 57.14, 57.28, 57.28, 57.29, 57.29, 57.29, 57.42, 57.42, 57.42, 57.42, 57.42, 58.43, 60.66, 60.66, 63.51, 63.52, 63.52, 64.47, 65.58, 65.58, 65.58, 65.58, 66.31, 66.31, 66.31, 66.31, 66.31, 67.32, 67.32, 67.32, 67.84, 67.84, 67.84, 67.84, 68.04, 68.04, 68.04, 68.04, 68.87, 68.87, 68.87, 68.87, 68.87, 68.87, 70.05, 70.05, 70.05, 73.19, 73.19, 73.19, 73.19, 73.19, 73.2, 73.2, 73.2, 73.2, 73.2, 73.66, 73.66, 73.67, 73.67, 73.67, 73.67, 73.67, 74.2, 74.2, 79.67, 80.41, 81.07, 81.07, 81.07, 81.07, 81.07]
+
+
+def _created_schedule() -> list:
+    return list(_CREATED_SCHEDULE_S)
+
+
+_EXPERIMENT_FLAGS = (
+    "ff_checkout_habanero_amount_summary_expanded_eff "
+    "ff_checkout_habanero_combined_contact_payment_view_eff "
+    "ff_checkout_habanero_remount_crash_fix_eff ff_elements_ae_autofill_validation "
+    "ff_elements_ae_south_korea_locality_eff ff_elements_apple_pay_billing_address_change_eff "
+    "ff_elements_apple_pay_billing_address_normalization_eff "
+    "ff_elements_apple_pay_force_disable_in_cards ff_elements_card_brand_funding_filtering_eff "
+    "ff_elements_compound_fieldset_errors_eff ff_elements_ece_payer_failure_reasons_eff "
+    "ff_elements_eps_luxe_eff ff_elements_ewcs_ece_gpay_billing_tax_eff "
+    "ff_elements_ewcs_gpay_billing_tax_eff ff_elements_express_checkout_link_ulm_eff "
+    "ff_elements_habanero_dedupe_pm_mandate_eff ff_elements_habanero_generic_decline_recovery_eff "
+    "ff_elements_hide_cb_icon_when_visa_mastercard_blocked_eff ff_elements_p24_luxe_eff "
+    "ff_elements_pe_auto_tax_binding_eff ff_elements_pe_prefer_merchant_default_country_eff "
+    "ff_elements_pe_preserve_shipping_as_billing_choice_eff "
+    "ff_elements_pm_create_passive_hcaptcha_bacs_debit_eff ff_elements_samsung_pay_merchant_id_eff "
+    "ff_elements_skeleton_loader_delay_eff"
+)
+
+
+def _experiments_in_treatment() -> str:
+    """The capture's Elements session experiment list, jittered per run."""
+    return " ".join(
+        flag if random.random() < 0.92 else f"{flag}:{random.randint(1, 3)}"
+        for flag in _EXPERIMENT_FLAGS
+    )
 
 
 class _Drop:

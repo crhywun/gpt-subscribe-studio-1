@@ -12,6 +12,8 @@ from gss_core.chatgpt import ACCOUNTS_CHECK_PATH, ChatGPTClient
 from gss_core.session_token import parse_session_bundle
 
 COOKIE = "__Secure-next-auth.session-token"
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/150.0.7871.189 Safari/537.36")
 
 
 def jwt(account):
@@ -68,7 +70,7 @@ class Http:
 def build(monkeypatch, **kwargs):
     client = ChatGPTClient.from_raw_session(json.dumps({
         "accessToken": jwt("acct-old"), "sessionToken": "original-cookie", "deviceId": "original-device",
-        "fingerprint": {"userAgent": "Fixture UA", "language": "zh-CN", "timezone": "Asia/Shanghai"},
+        "fingerprint": {"userAgent": UA, "language": "zh-CN", "timezone": "Asia/Shanghai"},
     }), proxy="http://fixture-proxy.invalid:3010")
     client._http = Http(**kwargs)
     client._http.headers.update(client._identity_headers())
@@ -93,7 +95,7 @@ def test_checkout_401_refreshes_once_and_reuses_purchase_attempt(monkeypatch):
     assert first["headers"]["Authorization"] == "Bearer " + jwt("acct-old")
     assert second["headers"]["Authorization"] == "Bearer " + jwt("acct-new")
     assert second["headers"]["chatgpt-account-id"] == "acct-new"
-    assert second["headers"]["User-Agent"] == "Fixture UA"
+    assert second["headers"]["User-Agent"] == UA
     assert "original-device" in second["headers"]["Cookie"]
     assert "rotated-cookie" in second["headers"]["Cookie"]
     assert first["headers"]["openai-sentinel-token"] != second["headers"]["openai-sentinel-token"]
@@ -103,7 +105,7 @@ def test_checkout_401_refreshes_once_and_reuses_purchase_attempt(monkeypatch):
     renewed = parse_session_bundle(result.refreshed_session)
     assert renewed.access_token == jwt("acct-new")
     assert renewed.session_token == "rotated-cookie"
-    assert renewed.fingerprint["ua"] == "Fixture UA"
+    assert renewed.fingerprint["ua"] == UA
     assert result.refreshed_session not in repr(result)
 
 

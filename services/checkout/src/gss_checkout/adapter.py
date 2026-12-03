@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Iterable, List, Optional
 
@@ -27,23 +27,27 @@ _STRIPE_PROXY_CHECK_URL = "https://api.stripe.com/v1/payment_methods"
 _STRIPE_PROXY_CHECK_TIMEOUT = 8.0
 
 
-def _probe_stripe_proxy(proxy: Optional[str], *, timeout: float = _STRIPE_PROXY_CHECK_TIMEOUT) -> bool:
-    """通过选定代理访问 Stripe，接受鉴权失败而拒绝代理错误。"""
+def _probe_stripe_proxy(proxy: Optional[str], *, session: str, country: str,
+                        timeout: float = _STRIPE_PROXY_CHECK_TIMEOUT) -> bool:
+    """Probe the selected route with the exact frozen Team Session identity."""
+    client = ChatGPTClient.from_raw_session(session, proxy=proxy)
+    client.timeout = float(timeout)
     try:
-        from gss_core.chatgpt import _new_session
-
-        http = _new_session(proxy=proxy, timeout=timeout)
+        client.apply_region_defaults(country)
+        # This local capability check precedes even the unauthenticated Stripe GET.
+        # Identity errors retain their classification and never trigger SID rotation.
+        client.preflight_browser()
         try:
-            response = http.get(_STRIPE_PROXY_CHECK_URL, timeout=timeout)
-        finally:
-            close = getattr(http, "close", None)
-            if callable(close):
-                close()
+            response = client.stripe_http.get(_STRIPE_PROXY_CHECK_URL, timeout=timeout)
+        except DomainError:
+            raise
+        except Exception as exc:
+            logger.warning("Team Stripe 代理预检失败 type=%s", type(exc).__name__)
+            return False
         status = int(getattr(response, "status_code", 0) or 0)
         return 200 <= status < 500 and status != 407
-    except Exception as exc:
-        logger.warning("Team Stripe 代理预检失败 type=%s", type(exc).__name__)
-        return False
+    finally:
+        client.close()
 
 
 def _team_proxy_candidates(proxy: Optional[str]) -> Iterable[Optional[str]]:
@@ -106,18 +110,22 @@ class UpstreamCheckoutAdapter(CheckoutAdapterBase):
         used_proxy = proxy
         created = None
         if req.plan is Plan.TEAM:
-            # Preflight the configured route; with no proxy configured use the direct route.
+            # Freeze missing browser fields once before choosing an exit. The same
+            # snapshot feeds probe, refresh/create, and the exported order handoff.
+            bound_request = await asyncio.to_thread(self._freeze_team_identity, req, proxy)
             for candidate in _team_proxy_candidates(proxy):
                 reachable = await asyncio.to_thread(
                     _probe_stripe_proxy,
                     candidate,
+                    session=bound_request.session,
+                    country=bound_request.billing_country,
                     timeout=_STRIPE_PROXY_CHECK_TIMEOUT,
                 )
                 if not reachable:
                     logger.warning("checkout_proxy_failed stage=team_stripe_precheck code=unreachable")
                     continue
                 try:
-                    created = await asyncio.to_thread(self._create, req, candidate)
+                    created = await asyncio.to_thread(self._create, bound_request, candidate)
                     used_proxy = candidate
                     break
                 except DomainError as exc:
@@ -148,6 +156,15 @@ class UpstreamCheckoutAdapter(CheckoutAdapterBase):
         return self._result(req, created, used_proxy)
 
     @staticmethod
+    def _freeze_team_identity(req: CheckoutRequest, proxy: Optional[str]) -> CheckoutRequest:
+        client = ChatGPTClient.from_raw_session(req.session, proxy=proxy)
+        try:
+            client.apply_region_defaults(req.billing_country)
+            return replace(req, session=client.export_session())
+        finally:
+            client.close()
+
+    @staticmethod
     def _result(req: CheckoutRequest, created, used_proxy: Optional[str]) -> CheckoutResult:
         amount = created.amount
         # Team uses the final checkout quote, including seats, interval and promotion.
@@ -163,7 +180,7 @@ class UpstreamCheckoutAdapter(CheckoutAdapterBase):
             checkout_session_id=created.checkout_session_id,
             publishable_key=created.publishable_key or None,
             customer_session_client_secret=created.customer_session_client_secret or None,
-            billing=dict(address_for(req.billing_country)),
+            billing=dict(getattr(created, "billing", None) or address_for(req.billing_country)),
             checkout_kind=created.checkout_kind or "custom",
             confirm_return_url=created.confirm_return_url or "",
             effective_proxy=used_proxy,
@@ -176,8 +193,16 @@ class UpstreamCheckoutAdapter(CheckoutAdapterBase):
         client = ChatGPTClient.from_raw_session(req.session, proxy=proxy)
         client.timeout = float(self.timeout)
         try:
+            apply_region = getattr(client, "apply_region_defaults", None)
+            if callable(apply_region):
+                apply_region(req.billing_country)
+            preflight = getattr(client, "preflight_browser", None)
+            if callable(preflight):
+                preflight()
             try:
                 refreshed = client.refresh_session()
+            except DomainError:
+                raise
             except Exception:
                 if not self.require_fresh_session:
                     raise
@@ -201,6 +226,9 @@ class UpstreamCheckoutAdapter(CheckoutAdapterBase):
                 workspace_name=req.workspace_name,
                 seat_quantity=req.seat_quantity,
                 price_interval=req.price_interval,
+                # One address for the tax quote and for every later request on
+                # this order; a second random address would change the total.
+                billing=address_for(req.billing_country),
             )
         finally:
             client.close()

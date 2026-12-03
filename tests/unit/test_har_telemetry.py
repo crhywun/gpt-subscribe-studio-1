@@ -16,8 +16,8 @@ from gss_core.har_telemetry import (
     catalog_info,
 )
 
-HAR_SHA = "72aa07e9b852c311a85f41114859ef68d69647da748d965f5225978a698f2bf8"
-CAPTURED_STRIPE_JS_ID = "2e066c68-cff7-4d6c-9039-6ef335151673"
+HAR_SHA = "bc41b1b7d1b217685d6de05e508788c34fc440ff2ad4baa800f5bf6440a0b9a5"
+CAPTURED_STRIPE_JS_ID = "22b274fb-1ad3-4d9c-b600-bc766c663b91"
 CAPTURED_EMAIL = "fixture@example.test"
 
 
@@ -58,10 +58,10 @@ def _decode_fingerprint(request: httpx.Request) -> dict:
 def test_catalog_matches_capture():
     info = catalog_info()
     assert info["har_sha256"] == HAR_SHA
-    assert info["events"] == 271
-    assert info["unique_events"] == 137
-    assert info["stripe_event_posts"] == 89
-    assert info["stripe_js_build"] == "334e88f07c"
+    assert info["events"] == 269
+    assert info["unique_events"] == 144
+    assert info["stripe_event_posts"] == 82
+    assert info["stripe_js_build"] == "01fea00c60"
 
 
 def test_fingerprint_registration_shape():

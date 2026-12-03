@@ -339,7 +339,11 @@ async def _create_session_order(payload: OrderCreateRequest, idempotency_key: st
     if not bundle.access_token and bundle.session_token:
         client = ChatGPTClient.from_raw_session(raw_session, proxy=exit_proxy)
         try:
+            client.apply_region_defaults(country)
+            await asyncio.to_thread(client.preflight_browser)
             refreshed = await asyncio.to_thread(client.refresh_session)
+        except DomainError as exc:
+            raise _from_domain(exc)
         except Exception as exc:
             logger.warning("session token 换取失败: %s", redact_sensitive(str(exc))[:200])
             refreshed = False
@@ -358,7 +362,7 @@ async def _create_session_order(payload: OrderCreateRequest, idempotency_key: st
             "deviceId": client.device_id,
             "sessionId": client.oai_session_id,
             "cookies": client.extra_cookies,
-            "fingerprint": dict(client.fingerprint),
+            "fingerprint": client.browser_identity,
         })
         logger.info("已从 session token 换取 accessToken")
 
@@ -366,6 +370,9 @@ async def _create_session_order(payload: OrderCreateRequest, idempotency_key: st
         raise _error(status.HTTP_401_UNAUTHORIZED, ErrorCode.INVALID_SESSION, "JSON 中没有 accessToken")
 
     seats = terms.seat_quantity if terms is not None else 5
+    if terms is not None and seats != 1:
+        raise _error(status.HTTP_400_BAD_REQUEST, ErrorCode.TEAM_SINGLE_SEAT_ONLY,
+                     "Team 付款只允许单席位，请按 1 席位下单")
     workspace = terms.workspace_name if terms is not None else str(payload.workspace_name or "").strip()
     promo_code = (terms.promo_code or "") if terms is not None else str(payload.promo_code or "").strip()
     promo_campaign_id = str(payload.promo_campaign_id or "").strip()
@@ -682,9 +689,7 @@ async def _verify_order(order_id: str, paid: bool = False) -> OrderOut:
             raise _from_domain(exc)
         # 上游查询暂时出错：保持当前状态返回，由前端稍后重查，不把已支付订单打成失败。
         logger.warning("verify_failed id=%s error=%s", order_id, redact_sensitive(exc.message)[:200])
-        if paid:
-            await _mark_delivered(order_id)
-            return _to_out(store.get_order(order_id))  # type: ignore[arg-type]
+        # A client-supplied paid flag is a hint, never proof of settlement.
         view.last_error = f"订阅状态查询失败，稍后会自动重试：{exc.message[:120]}"
         return _to_out(store.get_order(order_id))  # type: ignore[arg-type]
     view.subscription = info
@@ -696,8 +701,6 @@ async def _verify_order(order_id: str, paid: bool = False) -> OrderOut:
         vault.drop(order_id)
         # SSE 通知：订阅激活并交付
         await notify_order_update(order_id, OrderStatus.DELIVERED, {"subscription_active": True})
-    elif paid:
-        await _mark_delivered(order_id)
     else:
         view.last_error = "订阅尚未生效，请稍后重试查询。"
         # SSE 通知：验证失败
@@ -788,6 +791,9 @@ async def pay_order_protocol(order_id: str, payload: ProtocolPayRequest, backgro
     if shared_protocol:
         if store.view(order_id).checkout_flow != "protocol":
             raise HTTPException(409, "请查询此 Team 账单连接器订单")
+        if order.plan is Plan.TEAM and (store.view(order_id).seat_quantity or 0) != 1:
+            raise _error(status.HTTP_400_BAD_REQUEST, ErrorCode.TEAM_SINGLE_SEAT_ONLY,
+                         "Team 付款只允许单席位，请按 1 席位下单")
         from .protocol_cards import BindProtocolRequest, bind_and_pay_protocol
         if payload.card is None or (payload.payment_method_id or "").strip():
             raise HTTPException(400, "协议付款需要 card 与 billing")
@@ -881,7 +887,7 @@ async def _pay_order_protocol(order_id: str, payload: ProtocolPayRequest) -> Pro
                 profile=getattr(secrets, "profile", None),
                 customer_session_client_secret=(
                     getattr(view, "customer_session_client_secret", "") or ""),
-                email=billing.get("email") or "",
+                email=billing.get("email") or email_from_access_token(session_raw) or "",
                 country=billing.get("country") or "",
                 account_id=secrets.account_id,
                 checkout_id=getattr(view, "checkout_session_id", "") or "",

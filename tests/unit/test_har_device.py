@@ -95,7 +95,7 @@ def test_profile_roundtrip_and_cookie():
 def test_oai_telemetry_header_shapes():
     assert oai_telemetry_header() == "[1,null]"
     value = oai_telemetry_header(6055)
-    assert value == "[1,6.1,20,473,3,2,0,6]"
+    assert value == "[1,6.05500000000,7,62,2,2,0,7]"
 
 
 def test_device_persists_per_account(tmp_path, monkeypatch):

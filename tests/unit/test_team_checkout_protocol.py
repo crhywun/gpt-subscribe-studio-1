@@ -24,6 +24,8 @@ BUYER = "buyer_fixture"
 WORKSPACE = "workspace_new_fixture"
 PROCESSOR = "openai_llc"
 PK = "pk_test_teamfixture"
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/150.0.7871.189 Safari/537.36")
 TERMS = {"workspace_name": "Fixture Workspace", "seat_quantity": 1,
          "price_interval": "month", "billing_country": "EG", "promo_code": "FIXTURE20"}
 RETURN = f"https://chatgpt.com/payments/success-team?stripe_session_id={CID}&account_id={WORKSPACE}&processor_entity={PROCESSOR}"
@@ -137,8 +139,11 @@ def test_create_update_promo_and_quote_are_one_bound_checkout(monkeypatch):
     posts = [(route, kwargs["json"]) for method, route, kwargs in client.http.calls if method == "POST"]
     assert [route for route, _ in posts] == ["/backend-api/payments/checkout", "/backend-api/payments/checkout/update", "/backend-api/payments/checkout/taxes"]
     first, update, taxes = [body for _, body in posts]
-    assert first["team_plan_data"]["seat_quantity"] == update["seat_quantity"] == 1
-    assert first["team_plan_data"]["seat_quantities"] == update["seat_quantities"] == [
+    assert first["team_plan_data"]["seat_quantity"] == 2
+    assert update["seat_quantity"] == 1
+    assert first["team_plan_data"]["seat_quantities"] == [
+        {"seat_type": "default", "quantity": 2}, {"seat_type": "prolite", "quantity": 0}]
+    assert update["seat_quantities"] == [
         {"seat_type": "default", "quantity": 1}, {"seat_type": "prolite", "quantity": 0}]
     assert first["team_plan_data"]["price_interval"] == update["price_interval"] == "month"
     assert first["promo_code"] == update["promo_code"] == TERMS["promo_code"]
@@ -237,7 +242,7 @@ class Scenario:
         class Client:
             account_id, access_token, device_id = BUYER, "fixture_token", "fixture_device"
             language, timezone, proxy = "en-US", "America/New_York", "http://proxy.fixture.invalid:8080"
-            fingerprint = {"ua": "Mozilla/5.0 FixtureBrowser/1.0", "locale": "en-US"}
+            fingerprint = {"ua": UA, "locale": "en-US"}
             extra_cookies, session_token = {}, ""
             def refresh_session(self):
                 return False
@@ -319,9 +324,12 @@ class Scenario:
                 return Response({"ok": True})
             raise AssertionError((method, route))
         def solve(url, **kwargs):
+            if url == "http://solver.fixture.invalid/preflight":
+                return Response({"ok": True, "browser": {
+                    "family": "chromium", "major": 150, "version": "150.0.7871.189"}}, status=200)
             assert url == "http://solver.fixture.invalid/solve"
             scenario.solves.append(kwargs["json"])
-            return Response({"token": "P1_team_fixture"})
+            return Response({"token": "P1_team_fixture"}, status=200)
         monkeypatch.setattr(TeamHarProtocol, "_prepare", prepare)
         monkeypatch.setattr(TeamHarProtocol, "_app", app)
         monkeypatch.setattr(TeamHarProtocol, "_stripe_session", lambda engine: scenario.stripe)
@@ -932,7 +940,7 @@ def test_creation_browser_identity_reaches_restored_client_device_and_solver(mon
         "chatgpt_account_id": BUYER}}).encode()).decode().rstrip("=")
     raw = {"accessToken": "header." + encoded + ".signature", "deviceId": "fixture_windows_device"}
     if recorded:
-        raw["fingerprint"] = {"ua": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.6723.91 Safari/537.36",
+        raw["fingerprint"] = {"ua": UA,
             "platform": "Win32", "locale": "fr-FR", "timezone": "Europe/Paris", "screen_w": 1440,
             "screen_h": 900, "avail_h": 860, "dpr": 2, "cores": 12, "memory": 16,
             "languages": ["fr-FR", "fr"], "client_hints": {"sec-ch-ua-platform": '"Windows"'}}

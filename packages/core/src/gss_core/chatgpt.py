@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import re
 import time
 import uuid
 from dataclasses import dataclass, field
+from copy import deepcopy
 from decimal import Decimal
 from typing import Any, Dict, Optional
 from urllib.parse import quote, urlencode
@@ -26,7 +28,11 @@ from gss_core.sentinel import extract_attestation, extract_build, header_value, 
 from gss_core.session_token import (
     SessionBundle, canonical_session_cookies, parse_session_bundle, session_cookie_value,
 )
-from gss_core.session_fingerprint import chromium_ua, fingerprint_os, merge_fingerprints
+from gss_core.session_fingerprint import chromium_ua, fingerprint_os
+from gss_core.browser_identity import (
+    DEFAULT_CHROME_BUILD, browser_transport, complete_browser_identity, validate_transport, preflight_browser,
+    solver_control_url, solver_proxy,
+)
 
 APP_BASE = "https://chatgpt.com"
 ACCOUNTS_CHECK_PATH = "/backend-api/accounts/check/v4-2023-04-27"
@@ -133,6 +139,21 @@ STRIPE_CHECKOUT_API_VERSION = (
     "checkout_manual_approval_preview=v1"
 )
 logger = logging.getLogger("gss.chatgpt")
+
+#: The create call has a global seat floor; the payable floor is per account and
+#: reported by upstream, so surface that number instead of the raw sentence.
+#: Codex browser profile: the same account reports business_minimum_seats=1
+#: only when the checkout is created and read with these headers.
+TEAM_SESSION_HEADERS = {
+    "originator": "Codex Browser",
+    "x-openai-web-frontend": "codex_webview",
+    "x-openai-codex-window-type": "browser",
+    "x-openai-rate-limit-join-workspace": "1",
+    "x-openai-checkout-source": "chatgpt_web_merged",
+    "OAI-Language": "en-US",
+}
+
+_TEAM_MIN_SEATS = re.compile(r"(?:minimum of|at least)\s+(\d+)(?:\s+seats?)?", re.I)
 _PLAN_NAME = {
     "plus": "chatgptplusplan",
     "go": "chatgptgoplan",
@@ -370,12 +391,17 @@ def _checkout_body(
     workspace_name: str = "",
     seat_quantity: int = 5,
     price_interval: str = "month",
+    provisional_seats: int = 0,
 ) -> Dict[str, Any]:
     if str(plan) == "team":
         terms = team_terms({"workspace_name": workspace_name or "Team Workspace",
             "seat_quantity": seat_quantity, "price_interval": price_interval,
             "billing_country": country, "promo_code": promo_code})
         seats, interval = terms["seat_quantity"], terms["price_interval"]
+        # Some accounts allow a single seat, but the platform rejects a create
+        # below its global minimum. Capture #333 creates five seats and then
+        # updates the same checkout down, so create provisionally and update.
+        create_seats = provisional_seats if provisional_seats else seats
         # Both Team captures return an oaics_ custom checkout with manual approval.
         cancel_params = {"price_interval": interval, "selectedPlan": interval}
         if terms.get("promo_code"):
@@ -394,13 +420,21 @@ def _checkout_body(
             "team_plan_data": {
                 "workspace_name": terms["workspace_name"],
                 "price_interval": interval,
-                "seat_quantity": seats,
+                "seat_quantity": create_seats,
                 "seat_quantities": [
-                    {"seat_type": "default", "quantity": seats},
+                    {"seat_type": "default", "quantity": create_seats},
                     {"seat_type": "prolite", "quantity": 0},
                 ],
             },
         }
+        if create_seats == 2 and seats == 1:
+            attempt = body["purchase_attempt_id"]
+            body["checkout_appearance"] = "dark"
+            # The capture keeps the promo in cancel_url; dropping it here made
+            # upstream withdraw the discount at confirm (promo_removed).
+            extra = f"&promoCode={quote(terms['promo_code'], safe='')}" if terms.get("promo_code") else ""
+            body["cancel_url"] = (f"{APP_BASE}/?numSeats=2&standardSeats=2&premiumSeats=0"
+                                  f"&attempt={attempt}{extra}#pricing")
         if terms.get("promo_code"):
             body["promo_code"] = terms["promo_code"]
         return body
@@ -454,6 +488,7 @@ class CheckoutSession:
     confirm_return_url: str = ""
     refreshed_session: Optional[str] = field(default=None, repr=False)
     team_context: Optional[Dict[str, Any]] = None
+    billing: Optional[Dict[str, str]] = None
 
 
 def jwt_account_id(access_token: str) -> str:
@@ -476,20 +511,38 @@ def jwt_account_id(access_token: str) -> str:
 
 
 def _new_session(*, proxy: Optional[str], timeout: float, impersonate: str = _IMPERSONATE):
+    import os as _os
+    if _os.environ.get("GSS_TLS_TRANSPORT", "on").lower() != "off":
+        try:
+            from gss_core.tls_transport import Session as TlsSession
+            session = TlsSession(impersonate=impersonate, timeout=timeout, proxy=proxy)
+            return session
+        except ImportError:
+            pass
+        except Exception:
+            pass  # tls_transport creation error; fall back to curl_cffi
     try:
         from curl_cffi.requests import Session as CurlSession
+        from curl_cffi import CurlOpt
+        from curl_cffi.requests.session import ExtraFingerprints
     except ImportError as exc:  # pragma: no cover
         raise DomainError(
             ErrorCode.CHECKOUT_UPSTREAM_ERROR,
             "缺少 curl_cffi，无法用浏览器指纹请求 ChatGPT",
         ) from exc
-    try:
-        session = CurlSession(impersonate=impersonate, timeout=timeout, default_headers=False)
-    except Exception:
-        session = CurlSession(impersonate="chrome150", timeout=timeout, default_headers=False)
+    validate_transport(impersonate)
+    proxy = str(proxy or "").strip()
+    # 真 Chrome 的 HTTP/2 帧特征（OpenAI 商户风控的传输层判定点）：
+    # - 统一 stream weight 256、非独占、发优先级帧
+    session = CurlSession(impersonate=impersonate, timeout=timeout, default_headers=False,
+                          curl_options={CurlOpt.PROXY: proxy, CurlOpt.NOPROXY: ""},
+                          extra_fp=ExtraFingerprints(
+                              http2_stream_weight=256,
+                              http2_stream_exclusive=False,
+                              http2_no_priority=False,
+                          ))
     if hasattr(session, "trust_env"):
         session.trust_env = False
-    proxy = str(proxy or "").strip()
     session.proxies = {"http": proxy, "https": proxy} if proxy else {}
     return session
 
@@ -516,6 +569,9 @@ class ChatGPTClient:
     _stripe_js_id: str = field(default="", repr=False)
     _elements_session_id: str = field(default="", repr=False)
     fingerprint: Dict[str, Any] = field(default_factory=dict, repr=False)
+    _resolved_identity: Dict[str, Any] = field(default_factory=dict, init=False, repr=False)
+    _transport_targets: Dict[str, str] = field(default_factory=dict, init=False, repr=False)
+    _browser_checks: Dict[str, Any] = field(default_factory=dict, init=False, repr=False)
     _refresh_outcome: str = field(default="not_attempted", repr=False)
     _refresh_status: int = field(default=0, repr=False)
     _managed_cookie_names: set[str] = field(default_factory=set, repr=False)
@@ -524,24 +580,56 @@ class ChatGPTClient:
         self.language = str(self.fingerprint.get("locale") or self.language)
         self.timezone = str(self.fingerprint.get("timezone") or self.timezone)
 
+    def _browser_snapshot(self) -> Dict[str, Any]:
+        if not self._resolved_identity:
+            profile = _pick_profile(self.device_id)
+            ua = self.fingerprint.get("ua") or profile["ua"].format(build=DEFAULT_CHROME_BUILD)
+            defaults = {"ua": ua, "device_id": self.device_id, **_profile_from_ua(ua), "locale": self.language,
+                        "languages": list(dict.fromkeys([self.language, self.language.split("-", 1)[0]])),
+                        "timezone": self.timezone, "memory": 8, "dpr": 1.0}
+            self._resolved_identity = complete_browser_identity(self.fingerprint, defaults)
+        return self._resolved_identity
+
+    @property
+    def transport_profile(self) -> Dict[str, Any]:
+        return browser_transport(self._browser_snapshot())
+
+    def preflight_browser(self) -> Dict[str, Any]:
+        identity = self.browser_identity
+        key = hashlib.sha256(json.dumps({"identity": identity, "proxy": solver_proxy(self.proxy),
+                                         "solver": solver_control_url()}, sort_keys=True).encode()).hexdigest()
+        if self._browser_checks.get("key") == key:
+            return deepcopy(self._browser_checks["result"])
+        result = preflight_browser(identity, self.proxy)
+        self._browser_checks = {"key": key, "result": result}
+        return deepcopy(result)
+
     def use_browser_defaults(self, defaults: Dict[str, Any]) -> None:
-        """Fill missing values from an order's browser, retaining session overrides."""
-        self.fingerprint = merge_fingerprints(defaults, self.fingerprint)
-        self.__post_init__()
-        for handle in (self._http, self._stripe_http):
+        """Restore one order identity; explicit Session fields retain precedence."""
+        self._resolved_identity = complete_browser_identity(self.fingerprint, {"device_id": self.device_id, **defaults})
+        self.language = self._resolved_identity["locale"]
+        self.timezone = self._resolved_identity["timezone"]
+        target = self.transport_profile["impersonate"]
+        for attr in ("_http", "_stripe_http"):
+            handle = getattr(self, attr)
+            if handle is not None and self._transport_targets.get(attr) not in (None, target):
+                handle.close()
+                setattr(self, attr, None)
+                self._transport_targets.pop(attr, None)
+                continue
             if handle is not None:
                 for name in list(handle.headers):
                     if name.lower().startswith("sec-ch-ua"):
                         handle.headers.pop(name, None)
                 identity = self._identity_headers()
-                if handle is self._stripe_http:
+                if attr == "_stripe_http":
                     identity = {key: value for key, value in identity.items()
                                 if key in {"User-Agent", "Accept-Language"} or key.startswith("sec-ch-ua")}
                 handle.headers.update(identity)
 
     @property
     def browser_timezone_offset_min(self) -> int:
-        if not self.fingerprint.get("timezone"):
+        if not self._browser_snapshot().get("timezone"):
             return 0
         from datetime import datetime
         from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -553,8 +641,9 @@ class ChatGPTClient:
 
     def apply_region_defaults(self, country: str) -> None:
         """Billing country supplies defaults; recorded browser values take priority."""
-        self.language = str(self.fingerprint.get("locale") or locale_for(country))
-        self.timezone = str(self.fingerprint.get("timezone") or timezone_for(country))
+        identity = self._resolved_identity or self.fingerprint
+        self.language = str(identity.get("locale") or locale_for(country))
+        self.timezone = str(identity.get("timezone") or timezone_for(country))
 
     @classmethod
     def from_raw_session(cls, raw: str, proxy: Optional[str] = None) -> "ChatGPTClient":
@@ -583,16 +672,14 @@ class ChatGPTClient:
 
     @property
     def profile(self) -> dict:
-        ua = str(self.fingerprint.get("ua") or "")
-        if not ua:
-            return _pick_profile(getattr(self, "device_id", "") or "")
-        key = fingerprint_os(ua, str(self.fingerprint.get("platform") or ""))
+        identity = self._browser_snapshot()
+        ua = identity["ua"]
+        key = fingerprint_os(ua, str(identity.get("platform") or ""))
         profile = dict(_PROFILES[key])
         profile["key"] = key
-        version = re.search(r"(?:Chrome|Chromium)/([\d.]+)", ua)
+        version = re.search(r"(?:Chrome|Chromium|Firefox)/([\d.]+)", ua)
         profile["build"] = version.group(1) if version else profile["builds"][0]
-        profile["hints"] = dict(profile["hints"]) if chromium_ua(ua) else {}
-        profile["hints"].update(self.fingerprint.get("client_hints") or {})
+        profile["hints"] = dict(identity.get("client_hints") or {})
         return profile
 
     @property
@@ -605,44 +692,29 @@ class ChatGPTClient:
 
     @property
     def sec_ch_ua(self) -> str:
-        recorded = (self.fingerprint.get("client_hints") or {}).get("sec-ch-ua")
-        if recorded:
-            return str(recorded)
-        if self.fingerprint.get("ua") and not chromium_ua(self.ua):
-            return ""
-        major = self.chrome_major
-        return ('"Google Chrome";v="' + major + '", "Chromium";v="' + major
-                + '", "Not(A:Brand";v="24"')
+        return str((self._browser_snapshot().get("client_hints") or {}).get("sec-ch-ua") or "")
 
     @property
     def ua(self) -> str:
-        return str(self.fingerprint.get("ua") or self.profile["ua"].format(build=self.chrome_build))
+        return str(self._browser_snapshot()["ua"])
 
     @property
     def sentinel_profile(self) -> dict:
-        p = self.profile
-        values = {"platform": p["platform"], "platform_label": p["label"],
-                  "screen_w": p["screen"][0], "screen_h": p["screen"][1],
-                  "avail_h": p["screen"][2], "cores": 8}
-        values.update({key: self.fingerprint[key] for key in values if key in self.fingerprint})
-        return values
+        identity = self._browser_snapshot()
+        return {key: identity[key] for key in
+                ("platform", "platform_label", "screen_w", "screen_h", "avail_h", "cores")}
 
     @property
     def browser_identity(self) -> dict:
         """The same values feed account requests and the checkout device profile."""
-        headers = self._identity_headers()
-        return {
-            "ua": self.ua, "locale": self.language, "timezone": self.timezone,
-            **self.sentinel_profile,
-            **self.fingerprint,
-            "client_hints": {key: value for key, value in headers.items() if key.startswith("sec-ch-ua")},
-        }
+        return deepcopy(self._browser_snapshot())
 
     def _identity_headers(self) -> Dict[str, str]:
+        identity = self._browser_snapshot()
         headers = {
             "User-Agent": self.ua,
             "Accept": "*/*",
-            "Accept-Language": f"{self.language},{self.language.split('-')[0]};q=0.9,en;q=0.8",
+            "Accept-Language": identity["accept_language"],
             "Authorization": f"Bearer {self.access_token}",
             "Origin": APP_BASE,
             "Referer": f"{APP_BASE}/",
@@ -657,16 +729,9 @@ class ChatGPTClient:
             "sec-fetch-dest": "empty",
             "sec-fetch-mode": "cors",
             "sec-fetch-site": "same-origin",
-            "sec-ch-ua": self.sec_ch_ua,
-            "sec-ch-ua-mobile": "?0",
-            **self.profile["hints"],
+            **identity["client_hints"],
             "Cookie": self._cookie_header(),
         }
-        if self.fingerprint.get("accept_language"):
-            headers["Accept-Language"] = str(self.fingerprint["accept_language"])
-        if "client_hints" in self.fingerprint or (self.fingerprint.get("ua") and not chromium_ua(self.ua)):
-            headers = {key: value for key, value in headers.items() if not key.startswith("sec-ch-ua")}
-        headers.update(self.fingerprint.get("client_hints") or {})
         if not self.access_token:
             # 仅凭 session cookie 换 token 时不发空的 Bearer。
             headers.pop("Authorization")
@@ -698,7 +763,7 @@ class ChatGPTClient:
         return json.dumps({
             "accessToken": self.access_token, "sessionToken": self.session_token,
             "deviceId": self.device_id, "sessionId": self.oai_session_id,
-            "cookies": dict(self.extra_cookies), "fingerprint": dict(self.fingerprint),
+            "cookies": dict(self.extra_cookies), "fingerprint": self.browser_identity,
         }, ensure_ascii=False)
 
     def _sync_identity_headers(self) -> None:
@@ -763,6 +828,8 @@ class ChatGPTClient:
                          "Cache-Control": "no-cache", "Pragma": "no-cache"},
                 timeout=self.timeout,
             )
+        except DomainError:
+            raise
         except Exception as exc:
             logger.warning("session 刷新失败（继续用原 session）: %s", redact_sensitive(str(exc))[:200])
             return False
@@ -830,6 +897,8 @@ class ChatGPTClient:
             timezone=self.timezone,
             cookie_header=self._cookie_header(),
             timeout_s=max(30.0, min(self.timeout, 90.0)),
+            identity=self.browser_identity,
+            impersonate=self.transport_profile["impersonate"],
             **self.sentinel_profile,
         )
         value = header_value(token)
@@ -851,7 +920,9 @@ class ChatGPTClient:
     @property
     def http(self):
         if self._http is None:
-            self._http = _new_session(proxy=self.proxy, timeout=self.timeout)
+            target = self.transport_profile["impersonate"]
+            self._http = _new_session(proxy=self.proxy, timeout=self.timeout, impersonate=target)
+            self._transport_targets["_http"] = target
             jar = getattr(self._http, "cookies", None)
             setter = getattr(jar, "set", None) if jar is not None else None
             if callable(setter):
@@ -877,7 +948,9 @@ class ChatGPTClient:
     @property
     def stripe_http(self):
         if self._stripe_http is None:
-            self._stripe_http = _new_session(proxy=self.proxy, timeout=self.timeout)
+            target = self.transport_profile["impersonate"]
+            self._stripe_http = _new_session(proxy=self.proxy, timeout=self.timeout, impersonate=target)
+            self._transport_targets["_stripe_http"] = target
             self._stripe_http.headers.update(
                 {
                     "User-Agent": self.ua,
@@ -899,6 +972,8 @@ class ChatGPTClient:
                     closer()
         self._http = None
         self._stripe_http = None
+        self._transport_targets.clear()
+        self._browser_checks.clear()
 
     def _raise(self, code: ErrorCode, response: Any, prefix: str) -> None:
         body = redact_sensitive(str(getattr(response, "text", ""))[:500])
@@ -1029,6 +1104,7 @@ class ChatGPTClient:
         workspace_name: str = "",
         seat_quantity: int = 5,
         price_interval: str = "month",
+        billing: Optional[Dict[str, str]] = None,
     ) -> CheckoutSession:
         country = country.upper()
         currency = currency_for(country)
@@ -1065,6 +1141,7 @@ class ChatGPTClient:
             workspace_name=workspace_name,
             seat_quantity=seat_quantity,
             price_interval=price_interval,
+            provisional_seats=max(2, min(5, int(seat_quantity))) if str(plan) == "team" else 0,
         )
         if terms is not None:
             existing = team_account_ids(self.team_accounts_payload())
@@ -1076,7 +1153,9 @@ class ChatGPTClient:
             try:
                 return self.http.post(
                     f"{APP_BASE}{path}", json=body,
-                    headers=self._route_headers(path, page_url=page_url), timeout=self.timeout,
+                    headers={**self._route_headers(path, page_url=page_url),
+                             **(TEAM_SESSION_HEADERS if team_context is not None else {})},
+                    timeout=self.timeout,
                 )
             except Exception as exc:
                 if team_context is None:
@@ -1179,22 +1258,48 @@ class ChatGPTClient:
                         customer_session_client_secret=str(payload.get("customer_session_client_secret") or ""),
                         checkout_kind="custom", confirm_return_url=confirm_return,
                         refreshed_session=self.export_session(), team_context=team_context)
+                    if terms["seat_quantity"] == 1:
+                        # Upstream only publishes the one-seat offer after this
+                        # seated read; without it the update below is rejected.
+                        read_route = f"/backend-api/payments/checkout/{processor}/{session_id}"
+                        try:
+                            self.http.get(APP_BASE + read_route,
+                                params={"supports_business_seat_offer": "true"},
+                                headers={**self._route_headers(read_route, page_url=page),
+                                         **TEAM_SESSION_HEADERS}, timeout=self.timeout)
+                        except Exception:
+                            logger.info("team_seat_offer_read_failed")
                     updated = self._update_team_checkout(session_id, processor_entity=processor,
                         plan_name="chatgptteamplan", price_interval=terms["price_interval"],
                         seat_quantity=terms["seat_quantity"], promo_code=terms.get("promo_code", ""),
-                        promo_campaign_id=campaign_id, page_url=page)
+                        promo_campaign_id=campaign_id, page_url=page,
+                        extra_headers=TEAM_SESSION_HEADERS)
                     updated_session = updated.get("checkout_session")
                     if updated.get("success") is not True:
                         raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Team 条款更新未确认成功",
                             {"checkout_update_rejected": updated.get("success") is False})
+                    # The seat floor is per account: a lower request is silently
+                    # kept at the account minimum, which must surface as such.
+                    relaxed = validate_team_checkout(updated_session, checkout_id=session_id, publishable_key=pk,
+                        processor=processor, account_id=self.account_id, currency=currency,
+                        terms=terms, binding=team_context, check_terms=False)
+                    if relaxed["seat_quantity"] != terms["seat_quantity"]:
+                        floor = updated_session.get("business_minimum_seats") if isinstance(updated_session, dict) else None
+                        minimum = floor if isinstance(floor, int) and not isinstance(floor, bool) else relaxed["seat_quantity"]
+                        raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR,
+                            f"该账号 Team 最低 {minimum} 席，请按该席位数量建单",
+                            {"team_minimum_seats": minimum, "checkout_update_rejected": True})
                     quote_info = validate_team_checkout(updated_session, checkout_id=session_id, publishable_key=pk,
                         processor=processor, account_id=self.account_id, currency=currency,
                         terms=terms, binding=team_context)
-                    # Price the requested seats and promo on this same checkout.
+                    # Price the requested seats and promo on this same checkout,
+                    # with the same address the order will later pay with.
                     route = "/backend-api/payments/checkout/taxes"
+                    team_billing = dict(billing) if billing else address_for(country)
                     taxed = self.http.post(APP_BASE + route, json=_taxes_body(checkout_id=session_id,
-                        billing=address_for(country), processor=processor, currency=currency),
-                        headers=self._route_headers(route, page_url=page), timeout=self.timeout)
+                        billing=team_billing, processor=processor, currency=currency),
+                        headers={**self._route_headers(route, page_url=page), **TEAM_SESSION_HEADERS},
+                        timeout=self.timeout)
                     if int(getattr(taxed, "status_code", 0) or 0) >= 400:
                         self._raise(ErrorCode.CHECKOUT_UPSTREAM_ERROR, taxed, "Team 账单税费")
                     quote_info = validate_team_checkout(_json(taxed).get("checkout_session"),
@@ -1205,6 +1310,8 @@ class ChatGPTClient:
                     quote_currency = currency
                     team_context["quote"] = {k: v for k, v in quote_info.items() if k != "workspace_id"}
                 except Exception as exc:
+                    if isinstance(exc, DomainError) and exc.detail.get("team_minimum_seats"):
+                        raise
                     # Preserve the original checkout after a downstream failure. The
                     # caller can inspect it; this method never creates a replacement.
                     detail = {"checkout_session_id": session_id, "checkout_submitted": True}
@@ -1221,16 +1328,18 @@ class ChatGPTClient:
                 )
                 if refreshed is not None:
                     amount, quote_currency = refreshed, refreshed_currency
-                billing = address_for(country)
+                quote_billing = dict(billing) if billing else address_for(country)
                 taxed, taxed_currency = self._quote_from_taxes(
                     checkout_id=session_id,
                     page_url=page,
                     currency=quote_currency or currency,
-                    billing=billing,
+                    billing=quote_billing,
                     processor=processor,
                 )
                 if taxed is not None:
                     amount, quote_currency = taxed, taxed_currency
+                logger.info("checkout_tax_quote state=%s amount=%s currency=%s",
+                            quote_billing.get("state") or "", amount, quote_currency or currency)
             customer_session = str(
                 payload.get("customer_session_client_secret")
                 or payload.get("customerSessionClientSecret")
@@ -1254,6 +1363,7 @@ class ChatGPTClient:
                 confirm_return_url="" if hosted else confirm_return,
                 refreshed_session=self.export_session(),
                 team_context=team_context,
+                billing=dict(billing) if billing else None,
             )
         except DomainError as exc:
             status = int(getattr(response, "status_code", 0) or 0)
@@ -1341,7 +1451,14 @@ class ChatGPTClient:
             return None, currency
         if int(getattr(response, "status_code", 0) or 0) >= 400:
             return None, currency
-        return quote_from_payload(_json(response), currency)
+        payload = _json(response)
+        # The taxed totals live under checkout_session; reading only the top
+        # level silently discarded the address-specific quote, so a tax-free
+        # state kept the default estimate instead of 0% tax.
+        session = payload.get("checkout_session")
+        session = session if isinstance(session, dict) else {}
+        amount, found = quote_from_payload(session or payload, currency)
+        return amount, found or currency
 
     def _update_team_checkout(
         self,
@@ -1354,6 +1471,7 @@ class ChatGPTClient:
         promo_campaign_id: str = "",
         promo_code: str = "",
         page_url: str = "",
+        extra_headers: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """HAR #333: update the same internal checkout, retaining seats/period/promo."""
         session_id = public_checkout_id(checkout_session_id)
@@ -1380,11 +1498,17 @@ class ChatGPTClient:
             body["promo_code"] = promo_code
         response = self.http.post(
             f"{APP_BASE}{route}", json=body,
-            headers=self._route_headers(route, page_url=page_url or f"{APP_BASE}/"),
+            headers={**self._route_headers(route, page_url=page_url or f"{APP_BASE}/"), **(extra_headers or {})},
             timeout=self.timeout,
         )
         status = int(getattr(response, "status_code", 0) or 0)
         if status >= 400:
+            text = str(getattr(response, "text", "") or "")
+            floor = _TEAM_MIN_SEATS.search(text)
+            if floor:
+                raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR,
+                    f"该账号 Team 最低 {floor[1]} 席，请按该席位数量建单",
+                    {"team_minimum_seats": int(floor[1]), "checkout_update_rejected": True})
             try:
                 self._raise(ErrorCode.CHECKOUT_UPSTREAM_ERROR, response, "Team 条款更新")
             except DomainError as exc:

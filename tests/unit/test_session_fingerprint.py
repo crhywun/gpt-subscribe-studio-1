@@ -10,6 +10,8 @@ from gss_core.plus_har_protocol import PlusHarProtocol, run_har_context
 from gss_core.saved_cards import verification_session
 from gss_core.session_token import parse_session_bundle
 from gss_core.stripe_protocol import PaymentOutcome
+from gss_core.browser_identity import identity_error
+from gss_contracts.errors import DomainError
 
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -49,7 +51,7 @@ def native_statsig_export(key="statsigContext"):
     return {
         "accessToken": "native-access-fixture", "sessionToken": "native-session-fixture",
         key: {"userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-                           "(KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36",
+                           "(KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36",
               "locale": "en-US", "deviceId": "native-statsig-device-fixture",
               "ip": "198.51.100.17", "country": "JP", "region": "Tokyo", "adsSegmentId": 5618,
               "accessToken": "ignored-statsig-secret"},
@@ -57,7 +59,7 @@ def native_statsig_export(key="statsigContext"):
 
 
 @pytest.mark.parametrize("key", ["statsigContext", "statsig_context"])
-def test_native_statsig_browser_metadata_reaches_both_http_clients(key):
+def test_native_statsig_browser_metadata_retained_without_tls_fallback(key, monkeypatch):
     raw = native_statsig_export(key)
     bundle = parse_session_bundle(json.dumps(raw))
     assert bundle.fingerprint["ua"] == raw[key]["userAgent"]
@@ -66,13 +68,22 @@ def test_native_statsig_browser_metadata_reaches_both_http_clients(key):
     assert not {"ip", "country", "region", "adsSegmentId", "timezone", "screen_w", "screen_h"}.intersection(bundle.fingerprint)
     assert "ignored-statsig-secret" not in json.dumps(bundle.fingerprint)
     client = ChatGPTClient.from_raw_session(json.dumps(raw))
+    requested = []
+    def unsupported(target):
+        requested.append(target)
+        raise identity_error("synthetic unavailable native profile", impersonate=target)
+    monkeypatch.setattr("gss_core.chatgpt.validate_transport", unsupported)
     try:
         client.apply_region_defaults("PH")
         assert client.language == "en-US"
-        for http in (client.http, client.stripe_http):
-            assert http.headers["User-Agent"] == raw[key]["userAgent"]
-            assert 'v="157"' in http.headers["sec-ch-ua"]
-            assert http.headers["Accept-Language"].startswith("en-US")
+        headers = client._identity_headers()
+        assert headers["User-Agent"] == raw[key]["userAgent"]
+        assert 'v="152"' in headers["sec-ch-ua"]
+        assert headers["Accept-Language"].startswith("en-US")
+        for name in ("http", "stripe_http"):
+            with pytest.raises(DomainError):
+                getattr(client, name)
+        assert requested == ["chrome157", "chrome157"]
         assert client._identity_headers()["oai-device-id"] == bundle.device_id
     finally:
         client.close()
@@ -202,7 +213,7 @@ def test_verification_session_round_trip_preserves_browser(monkeypatch):
     client = ChatGPTClient.from_raw_session(json.dumps(session_export()))
     monkeypatch.setattr("gss_core.saved_cards.restore_account", lambda *args: "account-fixture")
     restored = ChatGPTClient.from_raw_session(verification_session(client, "account-fixture"))
-    assert restored.fingerprint == client.fingerprint
+    assert restored.browser_identity == client.browser_identity
     assert restored.ua == UA
     assert restored._identity_headers()["Accept-Language"] == LANGUAGE
 
@@ -299,7 +310,7 @@ def test_outgoing_headers_keep_recorded_hints_on_the_wire(firefox):
     raw = session_export()
     if firefox:
         raw["fingerprint"] = {
-            "userAgent": "Mozilla/5.0 (X11; Linux x86_64; rv:160.0) Gecko/20100101 Firefox/160.0",
+            "userAgent": "Mozilla/5.0 (X11; Linux x86_64; rv:147.0) Gecko/20100101 Firefox/147.0",
             "language": "en-GB", "timezone": "Europe/London",
         }
     client = ChatGPTClient.from_raw_session(json.dumps(raw))
@@ -346,7 +357,7 @@ def test_solver_applies_recorded_brands_and_language_order():
     fp = parse_session_bundle(json.dumps(session_export())).fingerprint
     asyncio.run(solver.apply_browser_identity(Context(), object(), fp))
     assert sent["method"] == "Network.setUserAgentOverride"
-    assert sent["params"]["acceptLanguage"] == "zh-CN,zh,en-US"
+    assert sent["params"]["acceptLanguage"] == LANGUAGE
     assert sent["params"]["platform"] == "Win32"
     assert sent["params"]["userAgentMetadata"]["brands"] == [
         {"brand": "Chromium", "version": "150"},

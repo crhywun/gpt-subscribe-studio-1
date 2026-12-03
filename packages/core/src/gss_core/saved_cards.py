@@ -38,7 +38,7 @@ def verification_session(client: ChatGPTClient, expected_account: str) -> str:
         "deviceId": client.device_id,
         "sessionId": client.oai_session_id,
         "cookies": dict(client.extra_cookies),
-        "fingerprint": dict(getattr(client, "fingerprint", {}) or {}),
+        "fingerprint": client.browser_identity if isinstance(client, ChatGPTClient) else dict(getattr(client, "fingerprint", {}) or {}),
     })
 
 

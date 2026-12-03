@@ -9,6 +9,10 @@ import sys
 from pathlib import Path
 from typing import Any, Dict
 
+from gss_contracts.errors import DomainError, ErrorCode
+
+from .browser_identity import browser_metadata, browser_transport, validate_transport
+
 _ASSETS = Path(__file__).with_name("sentinel_assets")
 _BRIDGE = _ASSETS / "sentinel_bridge.js"
 _BRIDGE_VERSION = "20260810913b"
@@ -85,28 +89,59 @@ def mint(
     screen_h: int = 1080,
     avail_h: int = 1032,
     cores: int = 8,
+    identity: dict | None = None,
+    impersonate: str = "",
 ) -> Dict[str, Any]:
-    """返回哨兵 JSON；失败返回空 dict，由调用方决定是否中止。"""
+    """Return the token; identity errors fail before launching the transport.
 
+    Legacy callers get a snapshot from their existing browser arguments. A caller
+    supplying a unified identity must also supply its validated transport target.
+    """
+
+    if identity is not None and (not isinstance(identity, dict) or not impersonate):
+        raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR,
+                          "Sentinel identity requires an explicit TLS transport")
+    effective = dict(identity) if identity is not None else {
+        "ua": user_agent, "locale": language, "languages": [language],
+        "timezone": timezone, "platform": platform, "platform_label": platform_label,
+        "screen_w": screen_w, "screen_h": screen_h, "avail_h": avail_h, "cores": cores,
+    }
+    from .browser_identity import permissive_mode
+    # 支付测试放行：宽松模式下身份冲突只记录，不终止 Sentinel。
+    strict = not permissive_mode()
+    if not effective.get("ua") or effective["ua"] != user_agent:
+        if strict:
+            raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR,
+                              "Sentinel User-Agent conflicts with the session identity")
+        effective["ua"] = user_agent
+    if effective.get("device_id") and effective["device_id"] != device_id:
+        if strict:
+            raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR,
+                              "Sentinel device ID conflicts with the session identity")
+        effective["device_id"] = device_id
+    transport = browser_transport(effective)
+    target = str(impersonate or transport["impersonate"]).strip()
+    if target != transport["impersonate"]:
+        if strict:
+            raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR,
+                              "Sentinel TLS transport conflicts with the session identity")
+        target = transport["impersonate"]
+    target = validate_transport(target)
+    metadata = browser_metadata(effective)
     if not _BRIDGE.is_file():
         return {}
     payload = json.dumps(
         {
             "ua": user_agent,
-            "cores": cores,
+            "identity": effective,
+            "metadata": metadata,
+            "transport": transport,
+            "impersonate": target,
             "deviceId": device_id,
             "flow": flow,
             "proxy": proxy or "",
             "version": _BRIDGE_VERSION,
             "pageUrl": page_url,
-            "language": language,
-            "timezone": timezone,
-            "platform": platform,
-            "platformLabel": platform_label,
-            "screenW": screen_w,
-            "screenH": screen_h,
-            "availH": avail_h,
-            "maxTouchPoints": 0,
             "cookieHeader": cookie_header,
             "sentinelOrigin": "https://chatgpt.com",
         },
@@ -115,6 +150,8 @@ def mint(
     env = os.environ.copy()
     env.setdefault("PYTHON_BIN", sys.executable)
     env.setdefault("SENTINEL_PYTHON", sys.executable)
+    if effective.get("timezone"):
+        env["TZ"] = str(effective["timezone"])
     try:
         process = subprocess.run(
             [os.environ.get("SENTINEL_NODE") or "node", str(_BRIDGE)],
@@ -134,6 +171,9 @@ def mint(
         result = json.loads(output)
     except json.JSONDecodeError:
         return {}
+    if result.get("identity_error"):
+        raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR,
+                          "Sentinel rejected the session browser transport identity")
     if result.get("error") or not result.get("main"):
         return {}
     try:

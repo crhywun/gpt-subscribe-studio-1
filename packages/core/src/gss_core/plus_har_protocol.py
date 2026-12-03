@@ -19,14 +19,16 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
+import random
 import re
 import time
 import uuid
 from decimal import Decimal
 from threading import RLock
 from typing import Any, Dict, Optional
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, parse_qsl, unquote_plus, urlencode, urlsplit, urlunsplit
 
 import httpx
 
@@ -57,7 +59,8 @@ from gss_core.har_telemetry import (
     session_actor,
 )
 from gss_core.saved_cards import restore_account
-from gss_core.session_token import canonical_session_cookies
+from gss_core.session_token import canonical_session_cookies, email_from_access_token
+from gss_core.browser_identity import validate_transport, solver_control_url, solver_proxy
 from gss_core.saved_card_protocol import _factor, _minor, _stripe_error, outcome
 from gss_core.stripe_protocol import PaymentOutcome
 from gss_core.checkout_telemetry import CheckoutTelemetry, ObservedSession, curl_timing_infos
@@ -90,6 +93,17 @@ def har_recovery_stage(context: Dict[str, Any]) -> str:
     if context.get("token_started") or context.get("confirmation_token"):
         return "setup"
     return "checkout"
+
+
+
+def _chrome_http2_fp():
+    """True Chrome HTTP/2 frame characteristics (transport-level risk signal)."""
+    from curl_cffi.requests.session import ExtraFingerprints
+    return ExtraFingerprints(
+        http2_stream_weight=256,
+        http2_stream_exclusive=False,
+        http2_no_priority=False,
+    )
 
 
 class PlusHarProtocol:
@@ -162,8 +176,12 @@ class PlusHarProtocol:
             merged = dict(self.device.to_dict())
             merged.update({k: v for k, v in profile.items() if k in merged})
             self.device = DeviceProfile.from_dict(merged)
-        self.device = self.device.with_session_fingerprint(
-            getattr(identity_client, "fingerprint", {}) or {})
+        if isinstance(identity_client, ChatGPTClient):
+            identity_client.apply_region_defaults(self.country)
+            identity = identity_client.browser_identity
+        else:
+            identity = getattr(identity_client, "fingerprint", {}) or {}
+        self.device = self.device.with_session_fingerprint(identity)
         self._browser_identity = self.device.browser_identity()
         if isinstance(identity_client, ChatGPTClient):
             identity_client.use_browser_defaults(self._browser_identity)
@@ -178,7 +196,18 @@ class PlusHarProtocol:
         self._m: Any = None
         self._sink = _capture_sink()
         self.telemetry: Optional[StripeTelemetry] = None
-        self.t0 = time.time()
+        self._operations = operation_context if operation_context is not None else {}
+        # This is the first observed protocol attempt, not an inferred browser
+        # navigation time. Reuse it across this order's quote continuations.
+        now = time.time()
+        started = self._operations.get("har_started_at")
+        if (isinstance(started, (int, float)) and not isinstance(started, bool)
+                and 0 < started <= now and math.isfinite(started)):
+            self.t0 = float(started)
+        else:
+            self.t0 = now
+            if not self.read_only:
+                self._operations["har_started_at"] = now
         self.runtime = CheckoutTelemetry(self.checkout_id)
         self._phase_start_ns = time.perf_counter_ns()
         self.amount_minor = 0
@@ -196,7 +225,6 @@ class PlusHarProtocol:
         self.intent_secret = ""
         self.last_error: Dict[str, str] = {}
         self.raw: Dict[str, Any] = {}
-        self._operations = operation_context if operation_context is not None else {}
         self.customer_id = str(self._operations.get("customer_id") or "")
         self.payment_method_types = list(self._operations.get("plus_payment_method_types") or ["link", "card"])
         self._elements_quote: Optional[tuple] = None
@@ -281,9 +309,36 @@ class PlusHarProtocol:
         if self._web is not None:
             return self._web
         from curl_cffi.requests import Session as CurlSession
+        from curl_cffi import CurlOpt
 
+        validate_transport(self.device.impersonate)
+        try:
+            from gss_core.tls_transport import Session as TlsSession
+            session = TlsSession(impersonate=self.device.impersonate, timeout=self.timeout, proxy=self.proxy or "")
+            session.headers.update(self.device.web_headers(referer="https://chatgpt.com/"))
+            cookies = canonical_session_cookies(
+                dict(getattr(self.client, "extra_cookies", {}) or {}),
+                str(getattr(self.client, "session_token", "") or ""),
+            )
+            if getattr(self.client, "device_id", ""):
+                cookies["oai-did"] = self.client.device_id
+            cookies.setdefault("g_state", g_state_cookie(self.device))
+            for name, value in cookies.items():
+                if not name or value is None:
+                    continue
+                try:
+                    session.cookies.set(str(name), str(value), domain="chatgpt.com")
+                except Exception:
+                    continue
+            recorded = _RecordingSession(session, self._sink, "web") if self._sink else session
+            self._web = ObservedSession(recorded, self.runtime) if self.mode != "off" else recorded
+            return self._web
+        except ImportError:
+            pass
         session = CurlSession(impersonate=self.device.impersonate, default_headers=False,
-                              curl_infos=curl_timing_infos())
+                              curl_infos=curl_timing_infos(),
+                              curl_options={CurlOpt.PROXY: self.proxy or "", CurlOpt.NOPROXY: ""},
+                              extra_fp=_chrome_http2_fp())
         if hasattr(session, "trust_env"):
             session.trust_env = False
         if self.proxy:
@@ -311,9 +366,21 @@ class PlusHarProtocol:
     def _browser_session(self, headers: Dict[str, str]) -> Any:
         """curl_cffi session so api.stripe.com sees the same TLS as chatgpt.com."""
         from curl_cffi.requests import Session as CurlSession
+        from curl_cffi import CurlOpt
 
+        validate_transport(self.device.impersonate)
+        try:
+            from gss_core.tls_transport import Session as TlsSession
+            session = TlsSession(impersonate=self.device.impersonate, timeout=self.timeout, proxy=self.proxy or "")
+            session.headers.update(headers)
+            recorded = _RecordingSession(session, self._sink, "stripe") if self._sink else session
+            return ObservedSession(recorded, self.runtime) if self.mode != "off" else recorded
+        except ImportError:
+            pass
         session = CurlSession(impersonate=self.device.impersonate, timeout=self.timeout, default_headers=False,
-                              curl_infos=curl_timing_infos())
+                              curl_infos=curl_timing_infos(),
+                              curl_options={CurlOpt.PROXY: self.proxy or "", CurlOpt.NOPROXY: ""},
+                              extra_fp=_chrome_http2_fp())
         if hasattr(session, "trust_env"):
             session.trust_env = False
         if self.proxy:
@@ -360,10 +427,13 @@ class PlusHarProtocol:
 
     def _app(self, method: str, route: str, *, json_body: Any = None,
              params: Optional[Dict[str, Any]] = None, telemetry: Optional[str] = None,
-             referer: str = "https://chatgpt.com/") -> Any:
+             referer: str = "https://chatgpt.com/",
+             extra_headers: Optional[Dict[str, str]] = None) -> Any:
         url = f"{APP_BASE}{route}"
         headers = self._web_headers(referer=referer, json_body=json_body is not None,
                                     telemetry=telemetry)
+        if extra_headers:
+            headers.update(extra_headers)
         kwargs: Dict[str, Any] = {"headers": headers, "timeout": self.timeout}
         if json_body is not None:
             kwargs["json"] = json_body
@@ -377,7 +447,9 @@ class PlusHarProtocol:
             self.client = ChatGPTClient.from_raw_session(self.session, proxy=self.proxy)
             self.client.timeout = self.timeout
             self.client.use_browser_defaults(self._browser_identity)
-            self.device = self.device.with_session_fingerprint(self.client.fingerprint)
+            self.device = self.device.with_session_fingerprint(self.client.browser_identity)
+            if not self.read_only:
+                self.client.preflight_browser()
             try:
                 restore_account(self.client, self.expected_account)
             except DomainError:
@@ -387,10 +459,17 @@ class PlusHarProtocol:
                                   f"读取账号失败：{redact_sensitive(str(exc))[:120]}") from exc
         if not self.client.account_id and self.expected_account:
             self.client.account_id = self.expected_account
+        # Use the account email when billing did not supply one, matching the
+        # captured default-value field. This does not identify a decline cause.
+        if not self.email and self.client.access_token:
+            self.email = email_from_access_token(self.client.access_token)
         if isinstance(self.client, ChatGPTClient):
             self.client.use_browser_defaults(self.device.browser_identity())
-        identity = getattr(self.client, "fingerprint", {}) or {}
+        identity = (self.client.browser_identity if isinstance(self.client, ChatGPTClient)
+                    else getattr(self.client, "fingerprint", {}) or {})
         self.device = self.device.with_session_fingerprint(identity)
+        if not self.read_only and isinstance(self.client, ChatGPTClient):
+            self.client.preflight_browser()
         self.client.language = self.device.locale
         self.client.timezone = self.device.timezone
         # Refresh cached default headers after restoring recorded browser metadata.
@@ -399,19 +478,27 @@ class PlusHarProtocol:
                 handle.headers.update({"User-Agent": self.device.ua,
                                        "Accept-Language": self.device.accept_language()})
 
-        self.telemetry = StripeTelemetry(self._m_session(), TelemetryContext(
-            device=self.device,
-            key=self.publishable_key,
-            currency=self.currency,
-            amount=self.amount_minor,
-            account_id=self.client.account_id,
-            device_id=self.client.device_id or self.device.guid,
-            email=self.email,
-            country=self.country,
-            page_url="https://chatgpt.com/",
-            started_at=self.t0,
-            actor=session_actor(self.client.access_token),
-        ))
+        self.telemetry = StripeTelemetry(
+            self._m_session(), TelemetryContext(
+                device=self.device,
+                key=self.publishable_key,
+                currency=self.currency,
+                amount=self.amount_minor,
+                account_id=self.client.account_id,
+                device_id=self.client.device_id or self.device.guid,
+                email=self.email,
+                country=self.country,
+                page_url="https://chatgpt.com/",
+                started_at=self.t0,
+                actor=session_actor(self.client.access_token),
+            ),
+            # 2026-11-30 bank-reach capture: m.stripe.com/6 beacons run on the
+            # successful path (4 POSTs + 2 mouse timings) and their server-
+            # issued guid/muid/sid appear verbatim in the CToken. Enable the
+            # fingerprint beacons by default so device IDs are server-issued.
+            legacy_fingerprints=str(os.environ.get("GSS_LEGACY_FINGERPRINTS", "on")).lower()
+            not in {"off", "0", "false", "no"},
+        )
         budget = float(os.environ.get("GSS_HAR_TELEMETRY_BUDGET", "120") or 0)
         if budget > 0 and hasattr(self.telemetry, "deadline"):
             self.telemetry.deadline = time.time() + budget
@@ -419,6 +506,8 @@ class PlusHarProtocol:
     def _sentinel(self, flow: str) -> None:
         try:
             self.client.mint_sentinel(flow=flow, page_url="https://chatgpt.com/")
+        except DomainError:
+            raise
         except Exception as exc:  # noqa: BLE001
             logger.warning("plus_har_sentinel_failed flow=%s err=%s", flow, str(exc)[:120])
             return
@@ -443,7 +532,7 @@ class PlusHarProtocol:
             "supports_saved_payment_link": True,
             "checkout_ui_mode": "custom",
             "checkout_appearance": "light",
-            "cancel_url": "https://chatgpt.com/?cta_tab=personal",
+            "cancel_url": "https://chatgpt.com/?codex_upgrade_location=sidebar+profile#pricing",
             "purchase_attempt_id": str(uuid.uuid4()),
         }
         if self.promo_campaign_id:
@@ -879,12 +968,12 @@ class PlusHarProtocol:
             return self.explicit_hcaptcha
         if self._radar_cached:
             return self._radar_cached
-        solver = os.environ.get("GSS_LLM_SOLVER_URL", "").rstrip("/")
+        solver = solver_control_url()
         if not solver:
             return ""
-        if "host.docker.internal" in solver and not os.path.exists("/.dockerenv"):
-            solver = solver.replace("host.docker.internal", "127.0.0.1")
+        identity = self.device.browser_identity()
         payload = {
+            **identity,
             "sitekey": self.passive_captcha.get("site_key") or "24ed0064-62cf-4d42-9960-5dd1a41d4e29",
             "rqdata": self.passive_captcha.get("rqdata") or "",
             "host": "b.stripecdn.com",
@@ -898,42 +987,54 @@ class PlusHarProtocol:
             "screen_h": self.device.screen_h,
             "avail_h": self.device.avail_h,
             "dpr": self.device.dpr,
-            "viewport_w": (getattr(self.client, "fingerprint", {}) or {}).get("viewport_w"),
-            "viewport_h": (getattr(self.client, "fingerprint", {}) or {}).get("viewport_h"),
+            "viewport_w": self.device.viewport_w,
+            "viewport_h": self.device.viewport_h,
             "accept_language": self.device.accept_language(),
             "cores": self.device.cores,
             "locale": self.device.locale,
             "timezone": self.device.timezone,
         }
-        try:
-            response = httpx.post(f"{solver}/solve", json=payload,
-                                  timeout=httpx.Timeout(180.0, connect=15.0))
-            token = str((response.json() or {}).get("token") or "")
-            if token:
-                self._radar_cached = token
-                if self.telemetry is not None:
-                    # The capture carries the passive token in its SDK events.
-                    self.telemetry.ctx.hcaptcha_token = token
-                logger.info("plus_har_hcaptcha_token len=%s", len(token))
-            return token
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("plus_har_hcaptcha_failed err=%s", str(exc)[:120])
-            return ""
+        last_error = ""
+        for attempt in range(2):
+            # 隧道偶发被上游拒绝（cliproxy 返回非 TLS 字节）；换新 SID 重试一次。
+            if attempt:
+                from gss_core.proxies import rotate_proxy_sid
+                payload["proxy"] = rotate_proxy_sid(payload["proxy"])
+            try:
+                response = httpx.post(f"{solver}/solve", json=payload,
+                                      timeout=httpx.Timeout(180.0, connect=15.0), trust_env=False)
+                result = response.json()
+                token = str((result or {}).get("token") or "") if isinstance(result, dict) else ""
+                if response.status_code == 200 and token:
+                    self._radar_cached = token
+                    if self.telemetry is not None:
+                        # The capture carries the passive token in its SDK events.
+                        self.telemetry.ctx.hcaptcha_token = token
+                    logger.info("plus_har_hcaptcha_token len=%s attempt=%s", len(token), attempt + 1)
+                    return token
+                last_error = str(result.get("error") or "missing_token")[:80] if isinstance(result, dict) else "invalid_response"
+            except httpx.HTTPError as exc:
+                last_error = type(exc).__name__
+        raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR,
+                          "验证码服务未完成当前 Session 验证：" + last_error,
+                          {"stage": "captcha", "solver_error": last_error, "attempts": 2})
 
     def _solver_proxy(self) -> str:
-        """Chrome cannot do SOCKS5 auth, so a local HTTP bridge can be pinned."""
-        bridge = os.environ.get("GSS_SOLVER_PROXY", "").strip()
-        if bridge:
-            return bridge
-        proxy = str(self.proxy or "")
-        if proxy.startswith("socks5h://"):
-            return "socks5://" + proxy[len("socks5h://"):]
-        return proxy
+        """Pass the same per-order upstream; the solver owns authenticated SOCKS relay."""
+        return solver_proxy(self.proxy)
+
+    @staticmethod
+    def _format_card_number(raw: str) -> str:
+        """Capture #1142 sends the PAN grouped in fours, e.g. 4242 4242 4242 4242."""
+        digits = re.sub(r"\D", "", raw)
+        return " ".join(digits[index:index + 4] for index in range(0, len(digits), 4)) or raw
 
     def _confirmation_token_form(self) -> Dict[str, Any]:
-        """CToken form: current checkout methods and 2026-11-25 field structure."""
+        """Build fields from this order; captured values are not replayed."""
         b = self.billing
-        time_on_page = int((time.time() - self.t0) * 1000)
+        # Measured protocol elapsed time only. Do not add a fabricated delay
+        # or reset the origin on a quote-only continuation.
+        time_on_page = max(0, int((time.time() - self.t0) * 1000))
         # 抓包：真实扣款走 always 且带 linkSignup；应付 0 元走 SetupIntent，
         # 只有 limited 且不带 linkSignup。
         paid = bool(self.amount_minor and self.amount_minor > 0)
@@ -949,7 +1050,7 @@ class PlusHarProtocol:
             "payment_method_data[billing_details][phone]": str(b.get("phone") or ""),
             "payment_method_data[allow_redisplay]": "always" if paid else "limited",
             "payment_method_data[type]": "card",
-            "payment_method_data[card][number]": str(self.card.get("number") or ""),
+            "payment_method_data[card][number]": self._format_card_number(str(self.card.get("number") or "")),
             "payment_method_data[card][cvc]": str(self.card.get("cvc") or ""),
             "payment_method_data[card][exp_year]": str(self.card.get("exp_year") or ""),
             "payment_method_data[card][exp_month]": str(self.card.get("exp_month") or ""),
@@ -957,10 +1058,11 @@ class PlusHarProtocol:
             "payment_method_data[payment_user_agent]": self.device.payment_user_agent(),
             "payment_method_data[referrer]": "https://chatgpt.com",
             "payment_method_data[time_on_page]": str(time_on_page),
-            # 新版 Stripe.js 已不再上报遗留指纹，抓包里固定为 NA。
-            "payment_method_data[guid]": "NA",
-            "payment_method_data[muid]": "NA",
-            "payment_method_data[sid]": "NA",
+            # 2026-11-30 抓包 #1142：真实浏览器的 CToken 带服务端签发的
+            # guid/muid/sid（m/6 响应），42 字符，不再上报 NA。
+            "payment_method_data[guid]": self.device.guid,
+            "payment_method_data[muid]": self.device.muid,
+            "payment_method_data[sid]": self.device.sid,
             "setup_future_usage": "off_session",
             "set_as_default_payment_method": "false",
             "client_context[currency]": self.currency.lower(),
@@ -992,6 +1094,9 @@ class PlusHarProtocol:
             self.device.elements_session_config_id)
         if self.customer_id:
             form["client_context[customer]"] = self.customer_id
+        # The supplied 2026-11-30 project.har request #1142 DOES include this
+        # field. Restore the pre-patch contract; one SDK build alone cannot
+        # establish that an optional field is absent in every checkout.
         radar = self._radar_token()
         if radar:
             form["payment_method_data[radar_options][hcaptcha_token]"] = radar
@@ -1069,7 +1174,14 @@ class PlusHarProtocol:
         if not self._begin_write("app_confirmation_started"):
             raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "原商户确认已发出，请查询原付款结果")
         response = self._app("POST", "/backend-api/payments/checkout/confirm", json_body=body,
-                             telemetry=oai_telemetry_header((time.time() - self.t0) * 1000))
+                             telemetry=oai_telemetry_header((time.time() - self.t0) * 1000),
+                             extra_headers={
+                                 # Headers observed on the reference confirm request.
+                                 "x-oaics-server-confirm-card": "true",
+                                 "x-openai-checkout-method-retry": "1",
+                                 "x-openai-codex-checkout-view": "1",
+                                 "x-openai-rejoin-pro-cta": "1",
+                             })
         payload = _json(response)
         status = int(getattr(response, "status_code", 0) or 0)
         self.raw["confirm"] = payload
@@ -1375,6 +1487,28 @@ class PlusHarProtocol:
             if self.mode != "off":
                 self.telemetry.warm_assets()
             self._flush(PHASE_ELEMENTS)
+            # Radar 行为流对齐真实浏览器：Elements 加载后遥测就开始后台流出，
+            # 用户在页面上花几十秒填卡；CToken 之前已积累大量 200 送达的行为事件。
+            self._radar_warmup_thread = None
+            if self.mode != "off" and self.telemetry is not None:
+                # 独立 HTTP 会话：主流程 engine.close() 不再截断遥测线程
+                #（SessionClosed 曾把 cursor 卡在 51/271，仅 9/65 组送达）。
+                device = self.device
+                proxy = self.proxy
+                timeout = self.timeout
+                from gss_core.checkout_telemetry import curl_timing_infos
+                def _warmup_http():
+                    from curl_cffi.requests import Session as CurlSession
+                    from curl_cffi import CurlOpt
+                    session = CurlSession(impersonate=device.impersonate, timeout=timeout,
+                                          default_headers=False, curl_infos=curl_timing_infos(),
+                                          curl_options={CurlOpt.PROXY: proxy or "", CurlOpt.NOPROXY: ""})
+                    if hasattr(session, "trust_env"):
+                        session.trust_env = False
+                    session.headers.update(device.stripe_headers())
+                    return session
+                self._radar_warmup_thread = self.telemetry.start_background_to(
+                    PHASE_CARD_ENTRY - 1, http_factory=_warmup_http)
             self._consumers_lookup("web_payment_element")
             self._consumers_lookup("web_link_authentication_in_payment_element")
             if self.mode != "off":
@@ -1410,13 +1544,22 @@ class PlusHarProtocol:
             # Refresh only a changed configuration, keeping the same session.
             if self._elements_quote != self._elements_quote_binding():
                 self._elements_session()
+            self._radar_warmup_gate()
             self.stage = "setup"
             self._confirmation_token()
             self._flush(PHASE_TOKEN)
         self.stage = "payment"
 
-        self._sentinel("checkout_session_approval")
+        # HAR #318 confirm 的令牌结构：主令牌（p/c）来自 checkout_session_approval
+        # 的 chatreq，而 SO-Token 的 c 来自更早的 chatgpt_checkout chatreq（#39 token）。
+        # 顺序必须是先 chatgpt_checkout（产 SO）再 approval（覆盖主令牌但保留 SO）。
+        so_before = self.client.sentinel_so
         self._sentinel("chatgpt_checkout")
+        if not self.client.sentinel_so:
+            self.client.sentinel_so = so_before
+        self._sentinel("checkout_session_approval")
+        if not self.client.sentinel_so:
+            self.client.sentinel_so = so_before
         if self.mode != "off":
             self.runtime.confirm_started()
         confirmed = self._app_confirm()
@@ -1441,6 +1584,13 @@ class PlusHarProtocol:
                     out.state, out.intent_status, out.decline_code)
         if self.mode != "off" and self.telemetry is not None:
             self.telemetry.beat(2)
+            # 支付已 settle：后台补发 233..361 尾段（pre-token 只发到 232）。
+            # Bound tail delivery by its configured deadline. The numerical
+            # phase limit alone does not impose a wall-clock timeout.
+            tail_budget = float(os.environ.get("GSS_HAR_TELEMETRY_BUDGET", "120") or 0)
+            if tail_budget > 0 and hasattr(self.telemetry, "deadline"):
+                self.telemetry.deadline = time.time() + tail_budget
+            self.telemetry.start_background_to(10 ** 9)
         return out
 
     def _quote_guard(self) -> Optional[PaymentOutcome]:
@@ -1560,6 +1710,32 @@ class PlusHarProtocol:
                     and str(intent.get("currency") or "").upper() == self.currency)
         return self.intent_id.startswith("seti_") and self.amount_minor == 0
 
+    def _radar_warmup_gate(self) -> None:
+        """Bridge the gap between script-speed checkout and a human-paced page.
+
+        The capture shows ~97s between the first behaviour beacon and the
+        confirmation token; Radar scores that timeline. We advance the same
+        beacons in a background thread and hold the payment until a configured
+        minimum dwell time (default 8s, override with GSS_RADAR_WARMUP_SECONDS)
+        or until the pre-token telemetry has fully streamed, whichever comes
+        first. time_on_page then reflects the true elapsed dwell.
+        """
+        if self.mode == "off" or self.telemetry is None:
+            return
+        min_seconds = float(os.environ.get("GSS_RADAR_WARMUP_SECONDS", "8") or 0)
+        gate_timeout = float(os.environ.get("GSS_RADAR_WARMUP_TIMEOUT", "40") or 40)
+        stats = self.telemetry.wait_until(PHASE_CARD_ENTRY - 1,
+                                          min_seconds=min_seconds, timeout=gate_timeout)
+        # join 后台线程：emit 锁互斥 + 主线程后续 flush 不再与后台并发。
+        # Bound the join separately from the delivery wait. A timeout does
+        # not cancel the background worker and is not a memory-leak diagnosis.
+        if hasattr(self.telemetry, "join_background"):
+            self.telemetry.join_background(timeout=max(0.0, gate_timeout))
+        logger.info("plus_har_radar_warmup posts_ok=%s posts_failed=%s statuses=%s elapsed=%.1fs",
+                    stats.get("posts_ok", 0), stats.get("posts_failed", 0),
+                    json.dumps(stats.get("status_counts", {}), sort_keys=True),
+                    time.time() - self.t0)
+
     def _flush(self, phase: int) -> None:
         if self.mode == "off":
             return
@@ -1668,6 +1844,7 @@ def run_har_context(
     if not isinstance(runtime, CheckoutTelemetry):
         runtime = CheckoutTelemetry(str(spec.get("checkout_id") or ""))
     context["runtime_telemetry"] = runtime
+    country = str(spec.get("country") or (billing or {}).get("country") or "US").upper()
     device = None
     stored = context.get("har_device")
     if isinstance(stored, dict) and stored:
@@ -1675,6 +1852,10 @@ def run_har_context(
         if isinstance(client, ChatGPTClient):
             client.use_browser_defaults(device.browser_identity())
     try:
+        if isinstance(client, ChatGPTClient):
+            client.apply_region_defaults(country)
+            if not read_only:
+                client.preflight_browser()
         restore_account(client, str(spec.get("account_id") or ""))
     except DomainError as exc:
         payload = outcome("unknown", recovery_stage, redact_sensitive(exc.message)[:240],
@@ -1689,7 +1870,6 @@ def run_har_context(
     if client.account_id:
         context["account_id"] = client.account_id
     currency = str(spec.get("currency") or "USD").upper()
-    country = str(spec.get("country") or (billing or {}).get("country") or "US").upper()
     engine = engine_type(
         **({"team_terms": spec["team_terms"], "team_context": team_binding} if team_binding is not None else {}),
         plan=str(spec.get("plan") or "plus"),
@@ -1798,60 +1978,152 @@ class _RecordingSession:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
-    def _dump(self, method: str, url: str, kwargs: Dict[str, Any], response: Any) -> None:
+    def _dump(self, method: str, url: str, kwargs: Dict[str, Any], response: Any,
+              error: Optional[Exception] = None) -> None:
         if self._sink is None:
             return
-        body = kwargs.get("content") or kwargs.get("data") or kwargs.get("json") or ""
-        if not isinstance(body, (str, bytes)):
-            body = json.dumps(body, ensure_ascii=False)
-        if isinstance(body, bytes):
-            body = body.decode("utf-8", "replace")
-        text = ""
         try:
-            text = str(getattr(response, "text", "") or "")
-        except Exception:  # noqa: BLE001
-            text = ""
-        try:
-            self._sink(self._label, method, url, int(getattr(response, "status_code", 0) or 0),
+            # Observability is best-effort. Never consume an iterator/stream or
+            # let serialization replace a response after a financial write.
+            body: Any = ""
+            for key in ("content", "data", "json"):
+                if key in kwargs and kwargs[key] is not None:
+                    body = kwargs[key]
+                    break
+            if isinstance(body, bytes):
+                body = body.decode("utf-8", "replace")
+            elif isinstance(body, (dict, list, tuple)):
+                body = json.dumps(body, ensure_ascii=False)
+            elif not isinstance(body, str):
+                body = "<non-text body omitted>"
+            if error is not None:
+                # Preserve the real exception for the caller. Log its type, not
+                # its message, which can contain a URL or upstream credentials.
+                status = 0
+                text = json.dumps({"transport_error": type(error).__name__})
+            else:
+                status = int(getattr(response, "status_code", 0) or 0)
+                text = str(getattr(response, "text", "") or "")
+            self._sink(self._label, method, _mask_capture_url(url), status,
                        _mask_payload(body), _mask_payload(text))
         except Exception:  # noqa: BLE001
             pass
 
-    def get(self, url: str, **kwargs: Any) -> Any:
-        response = self._inner.get(url, **kwargs)
-        self._dump("GET", url, kwargs, response)
-        return response
-
-    def post(self, url: str, **kwargs: Any) -> Any:
-        response = self._inner.post(url, **kwargs)
-        self._dump("POST", url, kwargs, response)
-        return response
-
-    def request(self, method: str, url: str, **kwargs: Any) -> Any:
-        response = self._inner.request(method, url, **kwargs)
+    def _record(self, send: Any, method: str, url: str, kwargs: Dict[str, Any]) -> Any:
+        try:
+            response = send()
+        except Exception as exc:
+            self._dump(method, url, kwargs, None, error=exc)
+            raise
         self._dump(method, url, kwargs, response)
         return response
 
+    def get(self, url: str, **kwargs: Any) -> Any:
+        return self._record(lambda: self._inner.get(url, **kwargs), "GET", url, kwargs)
 
-_MASK_PATTERNS = (
-    (re.compile(r"(card\[number\]=)[^&]*"), r"\1<pan>"),
-    (re.compile(r"(card%5Bnumber%5D=)[^&]*"), r"\1<pan>"),
-    (re.compile(r"(card\[cvc\]=)[^&]*"), r"\1<cvc>"),
-    (re.compile(r"(card%5Bcvc%5D=)[^&]*"), r"\1<cvc>"),
-    (re.compile(r"(\"number\"\s*:\s*\")[^\"]*"), r"\1<pan>"),
-    (re.compile(r"(\"cvc\"\s*:\s*\")[^\"]*"), r"\1<cvc>"),
-    (re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]+"), r"\1<token>"),
-    (re.compile(r"([A-Za-z0-9._%+\-]+)@([A-Za-z0-9.\-]+\.[A-Za-z]{2,})"), r"<masked>@\2"),
-)
+    def post(self, url: str, **kwargs: Any) -> Any:
+        return self._record(lambda: self._inner.post(url, **kwargs), "POST", url, kwargs)
+
+    def request(self, method: str, url: str, **kwargs: Any) -> Any:
+        return self._record(lambda: self._inner.request(method, url, **kwargs), method, url, kwargs)
+
+
+_CAPTURE_PRIVATE = {
+    "number", "cardnumber", "pan", "cvc", "cvv", "cvv2", "expmonth", "expyear",
+    "email", "name", "phone", "line1", "line2", "city", "postalcode",
+    "authorization", "cookie", "setcookie", "password", "passwd", "apikey",
+    "clientsecret", "customersessionclientsecret", "accesstoken", "refreshtoken",
+    "sessiontoken", "session", "hcaptchatoken", "passivecaptchatoken", "captchatoken",
+    "rqdata", "ekey", "sentineltoken", "sentinelsotoken", "openaisentineltoken",
+    "openaisentinelsotoken", "confirmtoken", "confirmationtoken", "rvtimestamp",
+}
+_CAPTURE_BLOBS = {"data", "payload", "content", "body", "requestbody", "responsebody"}
+_CAPTURE_PAN = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
+_CAPTURE_SECRET = re.compile(r"\b[A-Za-z0-9_]+_secret_[A-Za-z0-9_]+\b")
+_CAPTURE_EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+
+
+def _capture_key_parts(key: Any) -> list[str]:
+    value = str(key)
+    # Inspect nested form keys regardless of hex casing or an extra encoding
+    # layer. Excessively encoded names are opaque rather than trusted.
+    for _ in range(3):
+        decoded = unquote_plus(value)
+        if decoded == value:
+            break
+        value = decoded
+    if "%" in value:
+        return ["payload"]
+    return [re.sub(r"[^a-z0-9]", "", item.lower())
+            for item in re.split(r"[\[\].]+", value) if item]
+
+
+def _mask_capture_scalar(value: str) -> str:
+    clean = redact_sensitive(value)
+    clean = _CAPTURE_SECRET.sub("<secret>", clean)
+    clean = _CAPTURE_PAN.sub("<pan>", clean)
+    return _CAPTURE_EMAIL.sub("<email>", clean)
+
+
+def _mask_capture_value(key: Any, value: Any, *, path: tuple[str, ...] = (), depth: int = 0) -> Any:
+    parts = _capture_key_parts(key) if key != "" else []
+    current = path + tuple(parts)
+    if (any(part in _CAPTURE_PRIVATE or part.endswith("token") or part.endswith("secret") for part in parts)
+            or ("state" in parts and any(part in {"address", "billingdetails", "billing"} for part in current))):
+        return "<redacted>"
+    if depth >= 32:
+        return "<nested value omitted>"
+    if isinstance(value, dict):
+        return {str(k): _mask_capture_value(k, v, path=current, depth=depth + 1) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_mask_capture_value("", item, path=current, depth=depth + 1) for item in value]
+    if any(part in _CAPTURE_BLOBS for part in parts):
+        return "<opaque value omitted>"
+    if isinstance(value, str):
+        return _mask_capture_scalar(value)
+    return value
 
 
 def _mask_payload(text: str) -> str:
+    """Redact a diagnostic copy; unsupported/oversize payloads stay omitted."""
     if not text:
         return text
-    out = text
-    for pattern, replacement in _MASK_PATTERNS:
-        out = pattern.sub(replacement, out)
-    return out[:200000]
+    if len(text) > 200000:
+        return "<oversize payload omitted>"
+    try:
+        payload = json.loads(text)
+    except (ValueError, TypeError):
+        payload = None
+    if isinstance(payload, (dict, list)):
+        return json.dumps(_mask_capture_value("", payload), ensure_ascii=False)
+    if isinstance(payload, str):
+        return json.dumps("<text value omitted>")
+    # Only recognized form syntax is parsed. Unknown text/binary diagnostics
+    # can contain an unlabelled CVC or token, so they are not written verbatim.
+    if "=" in text and not any(char in text for char in "\r\n"):
+        try:
+            pairs = parse_qsl(text, keep_blank_values=True, strict_parsing=True, max_num_fields=4096)
+            if pairs and all(key and not re.search(r"\s", key) for key, _ in pairs):
+                return urlencode([(key, _mask_capture_value(key, value)) for key, value in pairs])
+        except (ValueError, TypeError):
+            pass
+    return "<unstructured payload omitted>"
+
+
+def _mask_capture_url(url: str) -> str:
+    try:
+        parts = urlsplit(str(url))
+        if parts.scheme not in {"http", "https"} or not parts.hostname:
+            return "<url omitted>"
+        host = parts.hostname
+        if ":" in host:
+            host = "[" + host + "]"
+        if parts.port is not None:
+            host += ":" + str(parts.port)
+        query = _mask_payload(parts.query) if parts.query else ""
+        return urlunsplit((parts.scheme, host, _mask_capture_scalar(parts.path), query, ""))
+    except (ValueError, TypeError):
+        return "<url omitted>"
 
 
 def _capture_sink():

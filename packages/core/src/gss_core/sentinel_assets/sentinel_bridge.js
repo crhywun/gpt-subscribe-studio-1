@@ -8,7 +8,7 @@
  * 调 SentinelSDK.__proto2(flow) 拿 {t, so, c, seed, diff, powReq}，
  * Node 侧解 PoW 拼装两个 header 值，JSON 打到 stdout。
  *
- * 用法：把 {ua, cores, deviceId, flow, proxy, version} 以 JSON 从 stdin 传入。
+ * Input: {identity, metadata, transport, impersonate, deviceId, flow, proxy, version}.
  */
 "use strict";
 
@@ -70,7 +70,7 @@ function uuidv4() {
 const SEP = "\u2212"; // U+2212 MINUS SIGN
 const ANS_SDK_URL = "https://sentinel.openai.com/backend-api/sentinel/sdk.js";
 
-function makeGenerator(ua, cores, language, timezone, screenW, screenH) {
+function makeGenerator(ua, cores, language, languages, timezone, screenW, screenH) {
   const initialPerformance = 350.0 + Math.random() * 2200.0;
   const sw = Number(screenW) || 1920;
   const sh = Number(screenH) || 1080;
@@ -78,7 +78,7 @@ function makeGenerator(ua, cores, language, timezone, screenW, screenH) {
     ua,
     cores: cores || 16,
     language: language || "en-US",
-    languages: [language || "en-US", "en-US", "en"],
+    languages: languages.slice(),
     timezone: timezone || "America/Chicago",
     sid: uuidv4(),
     heapLimit: 4395630592,
@@ -170,10 +170,7 @@ function solvePoW(g, seed, difficulty) {
   return "gAAAAAB" + ERR_PREFIX + b64Compact(null) + "~S";
 }
 
-function makeFetch(ua, language, cookieHeader, dispatcher, fetchImpl, sentinelOrigin, frameUrl) {
-  // sdk 里的 fetch 桥到 fetchImpl：改写 URL 到 sentinel.openai.com、补头、走代理。
-  // 关键：dispatcher 与 fetchImpl 必须来自同一个 undici 版本，否则 Node 内置 fetch
-  // 校验外部 dispatcher 的 Request handler 会报 "invalid onRequestStart method"。
+function makeFetch(identity, cookieHeader, fetchImpl, sentinelOrigin, frameUrl) {
   return function (url, opts) {
     opts = opts || {};
     let u = String(url);
@@ -182,86 +179,63 @@ function makeFetch(ua, language, cookieHeader, dispatcher, fetchImpl, sentinelOr
     } else if (u.charAt(0) === "/") {
       u = sentinelOrigin + u;
     }
-    const headers = Object.assign(
-      {
-        "content-type": "text/plain;charset=UTF-8",
-        origin: sentinelOrigin,
-        referer: frameUrl,
-        "user-agent": ua,
-        accept: "*/*",
-        "accept-language": `${language},${language.split("-")[0]};q=0.9,en;q=0.8`,
-        ...(cookieHeader ? { cookie: cookieHeader } : {}),
-      },
-      opts.headers || {}
-    );
+    const headers = {
+      "content-type": "text/plain;charset=UTF-8",
+      origin: sentinelOrigin,
+      referer: frameUrl,
+      accept: "*/*",
+    };
+    const entries = opts.headers && typeof opts.headers.entries === "function"
+      ? Array.from(opts.headers.entries())
+      : (Array.isArray(opts.headers) ? opts.headers : Object.entries(opts.headers || {}));
+    for (const [name, value] of entries) headers[String(name).toLowerCase()] = String(value);
+    // Browser identity and its cookie jar remain bound even if the SDK supplies
+    // differently cased headers or a stale generated Client Hints value.
+    for (const name of Object.keys(headers)) {
+      if (name.startsWith("sec-ch-ua") || name === "cookie") delete headers[name];
+    }
+    headers["user-agent"] = identity.ua;
+    headers["accept-language"] = identity.accept_language;
+    for (const [name, value] of Object.entries(identity.client_hints || {})) {
+      headers[String(name).toLowerCase()] = String(value);
+    }
+    if (cookieHeader) headers.cookie = cookieHeader;
     const fopts = { method: opts.method || "GET", headers };
     if (opts.body != null) fopts.body = opts.body;
-    if (dispatcher) fopts.dispatcher = dispatcher;
     return fetchImpl(u, fopts);
   };
 }
 
-function makeCurlFetch(proxy) {
-  const { spawn } = require("child_process");
-  const marker = "\n__SENTINEL_HTTP_STATUS__:";
-  return function curlFetch(url, opts) {
-    opts = opts || {};
-    return new Promise((resolve, reject) => {
-      const args = [
-        "-sS",
-        "--compressed",
-        "--connect-timeout", "30",
-        "--max-time", "120",
-        // Windows 系统 curl 使用 Schannel；部分代理/TLS 链路会在 TLS1.3
-        // 凭据初始化阶段报 SEC_E_NO_CREDENTIALS。固定 TLS1.2 并关闭
-        // Schannel 吊销检查，避免 Sentinel 请求在生成风控令牌前被中断。
-        "--tlsv1.2",
-        "--tls-max", "1.2",
-        "--ssl-no-revoke",
-        "--http1.1",
-        "--proxy", proxy,
-        "-X", opts.method || "GET",
-      ];
-      Object.entries(opts.headers || {}).forEach(([name, value]) => {
-        args.push("-H", `${name}: ${value}`);
-      });
-      if (opts.body != null) {
-        args.push("--data-binary", String(opts.body));
-      }
-      args.push("-w", marker + "%{http_code}", String(url));
-      const child = spawn(process.env.SENTINEL_CURL || "curl", args, {
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      const stdout = [];
-      const stderr = [];
-      child.stdout.on("data", (chunk) => stdout.push(chunk));
-      child.stderr.on("data", (chunk) => stderr.push(chunk));
-      child.on("error", reject);
-      child.on("close", (code) => {
-        const raw = Buffer.concat(stdout).toString("utf8");
-        const markerAt = raw.lastIndexOf(marker);
-        const body = markerAt >= 0 ? raw.slice(0, markerAt) : raw;
-        const status = markerAt >= 0 ? Number(raw.slice(markerAt + marker.length)) : 0;
-        if (code !== 0) {
-          reject(new Error(Buffer.concat(stderr).toString("utf8").slice(0, 500) || `curl exit ${code}`));
-          return;
-        }
-        resolve({
-          status,
-          ok: status >= 200 && status < 300,
-          headers: { get: () => null },
-          text: async () => body,
-          json: async () => JSON.parse(body),
-        });
-      });
-    });
+function transportError(message) {
+  const error = new Error(message);
+  error.identityError = true;
+  return error;
+}
+
+function curlResult(result, impersonate) {
+  if (result && result.error) {
+    const error = new Error(String(result.error));
+    error.identityError = !!result.identity_error;
+    throw error;
+  }
+  if (!result || result.impersonate !== impersonate) {
+    throw transportError("Sentinel curl response has a conflicting TLS identity");
+  }
+  const status = Number(result.status || 0);
+  const body = String(result.body || "");
+  return {
+    status,
+    ok: status >= 200 && status < 300,
+    headers: { get: () => null },
+    text: async () => body,
+    json: async () => JSON.parse(body),
   };
 }
 
 /* ── 常驻 curl 助手（可选加速）────────────────────────────────────────
- * SOCKS 代理时每次请求都要冷启动一个 ~32MB 的 Python(curl_cffi) 进程。
- * 常驻化后进程复用，请求/响应仍走与 stdin/stdout 完全一致的 JSON 协议。
- * 任何失败都会回退到下面的一次性进程，可用性不变。
+ * Requests can reuse a resident Python(curl_cffi) helper after an offline probe.
+ * Socket/protocol failures use the same target in a one-shot helper; explicit
+ * identity failures stop before an upstream request.
  */
 function curlDaemonSockets() {
   const explicit = String(process.env.SENTINEL_CURL_DAEMON_SOCKET || "").trim();
@@ -282,17 +256,14 @@ function curlDaemonSockets() {
 
 let curlDaemonCursor = 0;
 
-function residentCurlFetch(proxy, url, opts) {
-  const sockets = curlDaemonSockets();
-  if (!sockets.length) return null;
+function callCurlDaemon(socketPath, payload) {
   const net = require("net");
-  const target = sockets[curlDaemonCursorSafe() % sockets.length];
   return new Promise((resolve, reject) => {
     let settled = false;
     const chunks = [];
     let sock;
     try {
-      sock = net.connect(target);
+      sock = net.connect(socketPath);
     } catch (e) {
       reject(e);
       return;
@@ -306,14 +277,7 @@ function residentCurlFetch(proxy, url, opts) {
     if (timer.unref) timer.unref();
     sock.on("connect", () => {
       try {
-        sock.end(JSON.stringify({
-          url: String(url),
-          method: opts.method || "GET",
-          headers: opts.headers || {},
-          body: opts.body == null ? null : String(opts.body),
-          proxy,
-          timeout: 120,
-        }));
+        sock.end(JSON.stringify(payload));
       } catch (e) {
         if (!settled) { settled = true; clearTimeout(timer); reject(e); }
       }
@@ -328,17 +292,7 @@ function residentCurlFetch(proxy, url, opts) {
       if (settled) return;
       settled = true; clearTimeout(timer);
       try {
-        const result = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-        if (result && result.error) { reject(new Error(String(result.error))); return; }
-        const status = Number((result && result.status) || 0);
-        const body = String((result && result.body) || "");
-        resolve({
-          status,
-          ok: status >= 200 && status < 300,
-          headers: { get: () => null },
-          text: async () => body,
-          json: async () => JSON.parse(body),
-        });
+        resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
       } catch (e) {
         reject(e);
       }
@@ -351,14 +305,38 @@ function curlDaemonCursorSafe() {
   return curlDaemonCursor;
 }
 
-function makePythonCurlFetch(proxy) {
+function residentCurlFetch(payload) {
+  const sockets = curlDaemonSockets();
+  if (!sockets.length) return null;
+  const socketPath = sockets[curlDaemonCursorSafe() % sockets.length];
+  // Probe without a URL first: an older daemon must never send the request
+  // using its historical fixed TLS profile before noticing this protocol.
+  return callCurlDaemon(socketPath, {
+    validate_only: true,
+    impersonate: payload.impersonate,
+    transport: payload.transport,
+  }).then((probe) => {
+    if (probe && probe.identity_error) throw transportError(String(probe.error));
+    if (probe && probe.validated && probe.impersonate !== payload.impersonate) {
+      throw transportError("Sentinel curl daemon has a conflicting TLS identity");
+    }
+    if (!probe || !probe.validated) {
+      throw new Error("Sentinel curl daemon needs the identity transport protocol");
+    }
+    return callCurlDaemon(socketPath, payload);
+  }).then((result) => curlResult(result, payload.impersonate));
+}
+
+function makePythonCurlFetch(proxy, impersonate, identity, transport) {
   const { spawn } = require("child_process");
-  const helper = require("path").join(__dirname, "sentinel_curl_fetch.py");
+  const helper = path.join(__dirname, "sentinel_curl_fetch.py");
   const python = resolvePython();
-  function spawnCurlFetch(url, opts) {
-    opts = opts || {};
+  function spawnCurlFetch(payload) {
     return new Promise((resolve, reject) => {
-      const child = spawn(python, [helper], { stdio: ["pipe", "pipe", "pipe"] });
+      const child = spawn(python, [helper], {
+        stdio: ["pipe", "pipe", "pipe"],
+        env: { ...process.env, SENTINEL_CURL_DAEMON_SOCKET: "" },
+      });
       const stdout = [];
       const stderr = [];
       child.stdout.on("data", (chunk) => stdout.push(chunk));
@@ -370,41 +348,119 @@ function makePythonCurlFetch(proxy) {
           return;
         }
         try {
-          const result = JSON.parse(Buffer.concat(stdout).toString("utf8"));
-          const status = Number(result.status || 0);
-          const body = String(result.body || "");
-          resolve({
-            status,
-            ok: status >= 200 && status < 300,
-            headers: { get: () => null },
-            text: async () => body,
-            json: async () => JSON.parse(body),
-          });
+          resolve(curlResult(JSON.parse(Buffer.concat(stdout).toString("utf8")), impersonate));
         } catch (error) {
           reject(error);
         }
       });
-      child.stdin.end(JSON.stringify({
-        url: String(url),
-        method: opts.method || "GET",
-        headers: opts.headers || {},
-        body: opts.body == null ? null : String(opts.body),
-        proxy,
-        timeout: 120,
-      }));
+      child.stdin.end(JSON.stringify(payload));
     });
   }
 
   return function pythonCurlFetch(url, opts) {
     opts = opts || {};
-    const viaDaemon = residentCurlFetch(proxy, url, opts);
-    if (!viaDaemon) return spawnCurlFetch(url, opts);
-    return viaDaemon.catch(() => spawnCurlFetch(url, opts));
+    const payload = {
+      url: String(url),
+      method: opts.method || "GET",
+      headers: opts.headers || {},
+      body: opts.body == null ? null : String(opts.body),
+      proxy,
+      impersonate,
+      identity,
+      transport,
+      timeout: 120,
+    };
+    const viaDaemon = residentCurlFetch(payload);
+    if (!viaDaemon) return spawnCurlFetch(payload);
+    return viaDaemon.catch((error) => {
+      if (error.identityError) throw error;
+      return spawnCurlFetch(payload);
+    });
   };
 }
 
-// 只把「读 stdin / 写 stdout」抽出来，mint 逻辑本身一字未动。
-// 常驻模式下由 sentinel_daemon.js 传入 raw，返回值即原来的 stdout 内容。
+function readIdentity(args) {
+  const identity = args.identity;
+  const transport = args.transport;
+  if (!identity || typeof identity !== "object" || Array.isArray(identity)
+      || !transport || !args.impersonate || transport.impersonate !== args.impersonate) {
+    throw transportError("Sentinel requires a matching browser and TLS identity");
+  }
+  const ua = String(identity.ua || "");
+  if (!ua || (args.ua != null && args.ua !== ua)) {
+    throw transportError("Sentinel User-Agent conflicts with the session identity");
+  }
+  const version = transport.family === "chromium"
+    ? ua.match(/(?:Chrome|Chromium|CriOS)\/(\d+)/)
+    : (transport.family === "firefox" ? ua.match(/(?:Firefox|FxiOS)\/(\d+)/) : null);
+  const targetFamily = transport.family === "chromium" ? "chrome" : "firefox";
+  const expectedTarget = targetFamily === "chrome" && transport.major === 133
+    ? "chrome133a" : `${targetFamily}${transport.major}`;
+  if (!version || Number(version[1]) !== transport.major || args.impersonate !== expectedTarget) {
+    throw transportError("Sentinel TLS transport conflicts with the browser version");
+  }
+  if (identity.device_id && identity.device_id !== args.deviceId) {
+    throw transportError("Sentinel device ID conflicts with the session identity");
+  }
+  const language = identity.locale || (identity.languages || [])[0] || "en-US";
+  const languages = identity.languages === undefined ? [language] : identity.languages;
+  if (!Array.isArray(languages) || !languages.length || languages.some((value) => typeof value !== "string" || !value)) {
+    throw transportError("Sentinel browser languages are invalid");
+  }
+  const timezone = identity.timezone || "America/Chicago";
+  try { new Intl.DateTimeFormat("en-US", { timeZone: timezone }).format(); }
+  catch (_) { throw transportError("Sentinel browser timezone is invalid"); }
+  const hints = {};
+  for (const [name, value] of Object.entries(identity.client_hints || {})) {
+    if (!name.toLowerCase().startsWith("sec-ch-ua") || typeof value !== "string") {
+      throw transportError("Sentinel Client Hints are invalid");
+    }
+    hints[name.toLowerCase()] = value;
+  }
+  if (transport.family === "firefox" && Object.keys(hints).length) {
+    throw transportError("Sentinel Firefox identity contains Chromium Client Hints");
+  }
+  for (const name of ["sec-ch-ua", "sec-ch-ua-full-version-list"]) {
+    const brands = String(hints[name] || "").matchAll(/"([^"\r\n]+)"\s*;\s*v="([\d.]+)"/g);
+    for (const match of brands) {
+      if (["chromium", "google chrome", "chrome"].includes(match[1].toLowerCase())
+          && Number(match[2].split(".")[0]) !== transport.major) {
+        throw transportError("Sentinel Client Hints conflict with the browser version");
+      }
+    }
+  }
+  if (hints["sec-ch-ua-full-version"]
+      && Number(hints["sec-ch-ua-full-version"].replace(/"/g, "").split(".")[0]) !== transport.major) {
+    throw transportError("Sentinel Client Hints conflict with the browser version");
+  }
+  function number(name, fallback, zero = false) {
+    const value = identity[name] === undefined ? fallback : Number(identity[name]);
+    if (!Number.isFinite(value) || (zero ? value < 0 : value <= 0)) {
+      throw transportError("Sentinel browser field is invalid: " + name);
+    }
+    return value;
+  }
+  const screenW = number("screen_w", 1920);
+  const screenH = number("screen_h", 1080);
+  const availW = number("avail_w", screenW);
+  const availH = number("avail_h", screenH - 48);
+  return {
+    identity: {
+      ...identity, ua, locale: language, languages: languages.slice(), timezone,
+      accept_language: identity.accept_language === undefined ? languages.join(",") : identity.accept_language,
+      client_hints: hints,
+    },
+    metadata: args.metadata || {},
+    transport,
+    screenW, screenH, availW, availH,
+    viewportW: number("viewport_w", availW), viewportH: number("viewport_h", availH),
+    dpr: number("dpr", 1), memory: number("memory", 8), cores: number("cores", 8),
+    maxTouch: number("max_touch_points", 0, true),
+    colorDepth: number("color_depth", 24), pixelDepth: number("pixel_depth", 24),
+  };
+}
+
+// Each call creates a fresh VM and keeps its recorded identity in closures.
 async function handleRequest(raw) {
   let args;
   try {
@@ -413,56 +469,26 @@ async function handleRequest(raw) {
     return JSON.stringify({ error: "bad args json: " + e.message });
   }
 
-  const ua = args.ua || "";
-  const cores = args.cores || 16;
+  let browser;
+  try { browser = readIdentity(args); }
+  catch (error) { return JSON.stringify({ error: error.message, identity_error: true }); }
+  const { identity, metadata, transport, cores, screenW, screenH, availW, availH,
+    viewportW, viewportH, dpr, memory, maxTouch, colorDepth, pixelDepth } = browser;
+  const ua = identity.ua;
+  const language = identity.locale;
+  const languages = identity.languages;
+  const timezone = identity.timezone;
   const deviceId = args.deviceId || "";
   const flow = args.flow || "oauth_create_account";
   const proxy = args.proxy || "";
   const version = args.version || "20260219f9f6";
   const pageUrl = args.pageUrl || "https://auth.openai.com/about-you";
-  const language = args.language || "en-US";
-  const timezone = args.timezone || "America/Chicago";
   const cookieHeader = args.cookieHeader || "";
   const sentinelOrigin = args.sentinelOrigin || "https://chatgpt.com";
-  // 指纹档案驱动（与请求 UA/平台/屏幕一致，避免哨兵身份与请求身份打架）
-  const platform = args.platform || "Win32";
-  const platformLabel = args.platformLabel || "Windows";
-  const screenW = Number(args.screenW) || 1920;
-  const screenH = Number(args.screenH) || 1080;
-  const availH = Number(args.availH) || (screenH - 48);
-  const maxTouch = args.maxTouchPoints ? 1 : 0;
+  const platform = identity.platform || "Win32";
   const frameUrl = `${sentinelOrigin}/backend-api/sentinel/frame.html?sv=${version}`;
-
-  // fetch + ProxyAgent 必须同源（同一 undici 版本）。优先用 npm undici；
-  // 无代理且 undici 缺失时退回 Node 内置全局 fetch。
-  let undici = null;
-  try {
-    undici = require("undici");
-  } catch (_) {}
-
-  // 代理（undici ProxyAgent）——与注册同 IP 命中 /sentinel/req。
-  // 注意：undici 不会自动解析 URL 里的 user:pass@，必须显式给 Proxy-Authorization token。
-  let dispatcher = null;
-  let fetchImpl = undici && undici.fetch ? undici.fetch : fetch;
-  if (proxy) {
-    if (undici && /^https?:/i.test(proxy)) {
-      try {
-        const pu = new URL(proxy);
-        const opts = { uri: pu.origin }; // http://host:port（去掉 userinfo）
-        if (pu.username || pu.password) {
-          const auth = decodeURIComponent(pu.username) + ":" + decodeURIComponent(pu.password);
-          opts.token = "Basic " + Buffer.from(auth, "utf8").toString("base64");
-        }
-        dispatcher = new undici.ProxyAgent(opts);
-      } catch (e) {
-        return JSON.stringify({ error: "ProxyAgent 构造失败：" + ((e && e.message) || e) });
-      }
-    } else {
-      // SOCKS 代理在 Windows 系统 curl/Schannel 下会出现
-      // SEC_E_NO_CREDENTIALS；复用项目 curl_cffi 的 BoringSSL TLS 栈。
-      fetchImpl = makePythonCurlFetch(proxy);
-    }
-  }
+  // Direct, HTTP proxy, SOCKS and resident paths share this exact curl target.
+  const fetchImpl = makePythonCurlFetch(proxy, args.impersonate, identity, transport);
 
   const assetsDir = __dirname;
   const bootstrapSrc = fs.readFileSync(path.join(assetsDir, "sentinel_bootstrap.js"), "utf8");
@@ -477,15 +503,7 @@ async function handleRequest(raw) {
     setInterval,
     clearInterval,
     queueMicrotask,
-    fetch: makeFetch(
-      ua,
-      language,
-      cookieHeader,
-      dispatcher,
-      fetchImpl,
-      sentinelOrigin,
-      frameUrl
-    ),
+    fetch: makeFetch(identity, cookieHeader, fetchImpl, sentinelOrigin, frameUrl),
     TextEncoder,
     TextDecoder,
     btoa: (s) => Buffer.from(String(s), "latin1").toString("base64"),
@@ -500,15 +518,23 @@ async function handleRequest(raw) {
     __SEED_DID_VAL__: deviceId,
     __PAGE_URL__: pageUrl,
     __LANGUAGE__: language,
-    __LANGUAGES__: [language, "en-US", "en"],
+    __LANGUAGES__: languages,
     __TIMEZONE__: timezone,
     __COOKIE_HEADER__: cookieHeader,
     __PLATFORM__: platform,
-    __PLATFORM_LABEL__: platformLabel,
+    __USER_AGENT_METADATA__: metadata,
+    __BROWSER_FAMILY__: transport.family,
     __SCREEN_W__: screenW,
     __SCREEN_H__: screenH,
+    __AVAIL_W__: availW,
     __AVAIL_H__: availH,
+    __VIEWPORT_W__: viewportW,
+    __VIEWPORT_H__: viewportH,
+    __DPR__: dpr,
+    __MEMORY__: memory,
     __MAX_TOUCH__: maxTouch,
+    __COLOR_DEPTH__: colorDepth,
+    __PIXEL_DEPTH__: pixelDepth,
   };
   vm.createContext(sandbox);
 
@@ -533,7 +559,7 @@ async function handleRequest(raw) {
     const p = SDK.__proto2(flow);
     rawDriver = await Promise.resolve(p);
   } catch (e) {
-    return JSON.stringify({ error: "proto2: " + (e && e.stack || e) });
+    return JSON.stringify({ error: "proto2: " + (e && e.stack || e), identity_error: !!(e && e.identityError) });
   }
 
   let rd;
@@ -547,7 +573,7 @@ async function handleRequest(raw) {
     return JSON.stringify({ error: "driver 无 c", soErr: rd.soErr || "", raw: String(rawDriver).slice(0, 300) });
   }
 
-  const g = makeGenerator(ua, cores, language, timezone, screenW, screenH);
+  const g = makeGenerator(ua, cores, language, languages, timezone, screenW, screenH);
   let p;
   if (rd.powReq && rd.seed) {
     p = solvePoW(g, rd.seed, rd.diff);
@@ -572,15 +598,6 @@ async function handleRequest(raw) {
     hasSo: !!rd.so,
   });
 
-  // token 已写完，优雅关闭 undici 连接后自然退出，避开 Windows libuv 退出断言
-  // （该断言发生在 stdout 写出之后，不影响结果；但会让子进程 exit code 变脏）。
-  // 只关闭本次请求构造的 ProxyAgent。常驻模式下不能碰全局 dispatcher，
-  // 否则会连带废掉后续请求要复用的连接池。
-  if (dispatcher && typeof dispatcher.close === "function") {
-    try {
-      await Promise.resolve(dispatcher.close()).catch(() => {});
-    } catch (_) {}
-  }
   return out;
 }
 
@@ -597,19 +614,18 @@ async function runOnce() {
   const raw = await readStdin();
   const out = await handleRequest(raw);
   await new Promise((r) => process.stdout.write(out, r));
-  try {
-    const u = require("undici");
-    await Promise.resolve(u.getGlobalDispatcher().close()).catch(() => {});
-  } catch (_) {}
   // 兜底：若仍有 ref 句柄卡住事件循环，2s 后硬退出（unref 不阻塞正常退出）。
   setTimeout(() => process.exit(0), 2000).unref();
 }
 
-const daemonSocket = String(process.env.SENTINEL_DAEMON_SOCKET || "").trim();
-if (daemonSocket) {
-  require("./sentinel_daemon.js").serve(handleRequest, daemonSocket);
-} else {
-  runOnce().catch((e) => {
-    process.stdout.write(JSON.stringify({ error: "fatal: " + ((e && e.stack) || e) }), () => process.exit(1));
-  });
+module.exports = { handleRequest };
+if (require.main === module) {
+  const daemonSocket = String(process.env.SENTINEL_DAEMON_SOCKET || "").trim();
+  if (daemonSocket) {
+    require("./sentinel_daemon.js").serve(handleRequest, daemonSocket);
+  } else {
+    runOnce().catch((e) => {
+      process.stdout.write(JSON.stringify({ error: "fatal: " + ((e && e.stack) || e) }), () => process.exit(1));
+    });
+  }
 }

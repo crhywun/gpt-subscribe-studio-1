@@ -10,7 +10,7 @@ from copy import deepcopy
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from gss_core.chatgpt import _json, payment_intent_from_confirm
+from gss_core.chatgpt import TEAM_SESSION_HEADERS, _json, payment_intent_from_confirm
 from gss_core.har_telemetry import PHASE_CONFIRM, PHASE_ELEMENTS, PHASE_TAXES, PHASE_TAX_ID, PHASE_TOKEN
 from gss_core.plus_har_protocol import PlusHarProtocol, har_recovery_stage
 from gss_core.stripe_protocol import PaymentOutcome
@@ -71,6 +71,20 @@ def bind_team_spec(context: dict, spec: dict) -> dict:
 
 class TeamHarProtocol(PlusHarProtocol):
     """One Team purchase; the buyer account never substitutes for its workspace."""
+
+    def _app(self, method: str, route: str, **kwargs: Any) -> Any:
+        # The Codex browser profile is what makes upstream report a one-seat
+        # floor on this checkout, so every checkout call must keep carrying it.
+        # The Codex profile only negotiates the seat floor (create/read/update).
+        # Payment steps must look like the normal browser the capture used,
+        # otherwise the merchant rejects the confirmation as a non-browser client.
+        seat_routes = ("/backend-api/payments/checkout/update",
+                       "/backend-api/payments/checkout/openai_llc/")
+        if route == "/backend-api/payments/checkout" or route.startswith(seat_routes):
+            headers = dict(kwargs.pop("extra_headers", None) or {})
+            headers.update(TEAM_SESSION_HEADERS)
+            kwargs["extra_headers"] = headers
+        return super()._app(method, route, **kwargs)
 
     def __init__(self, *, team_terms: dict, team_context: dict, **kwargs: Any) -> None:
         super().__init__(**kwargs)

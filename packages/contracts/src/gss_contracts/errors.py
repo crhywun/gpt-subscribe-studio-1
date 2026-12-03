@@ -29,6 +29,7 @@ class ErrorCode(StrEnum):
     SUBSCRIPTION_NOT_ACTIVE = "subscription_not_active"
     IDEMPOTENCY_CONFLICT = "idempotency_conflict"
     COMPLIANCE_BLOCKED = "compliance_blocked"
+    TEAM_SINGLE_SEAT_ONLY = "team_single_seat_only"
 
 
 class DomainError(Exception):

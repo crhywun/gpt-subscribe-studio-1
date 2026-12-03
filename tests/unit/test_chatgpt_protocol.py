@@ -284,7 +284,8 @@ def test_header_value_strips_private_keys() -> None:
 
 def test_mint_without_node_is_empty(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SENTINEL_NODE", "/nonexistent-gss-node")
-    assert mint(flow="chatgpt_checkout", device_id="did", user_agent="ua") == {}
+    assert mint(flow="chatgpt_checkout", device_id="did",
+                user_agent="Mozilla/5.0 Chrome/136.0.7103.114 Safari/537.36") == {}
 
 
 class _FakeResponse:
@@ -632,8 +633,9 @@ def test_create_checkout_maps_team_seats_and_promo(monkeypatch: pytest.MonkeyPat
     assert body["checkout_ui_mode"] == "custom"
     assert body["checkout_source"] == "chatgpt_web_merged"
     assert body["supports_saved_payment_link"] is True
-    assert body["team_plan_data"]["seat_quantity"] == 8
-    assert body["team_plan_data"]["seat_quantities"][0] == {"seat_type": "default", "quantity": 8}
+    # The create call carries the platform floor (2..5); the update carries 8.
+    assert body["team_plan_data"]["seat_quantity"] == 5
+    assert body["team_plan_data"]["seat_quantities"][0] == {"seat_type": "default", "quantity": 5}
     assert body["team_plan_data"]["seat_quantities"][1] == {"seat_type": "prolite", "quantity": 0}
     assert body["team_plan_data"]["workspace_name"] == "Desk"
     assert body["promo_code"] == "TEAM50"

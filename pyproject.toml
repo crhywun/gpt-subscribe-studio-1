@@ -15,6 +15,9 @@ dependencies = [
     "requests>=2.32.0",
 ]
 
+[project.optional-dependencies]
+tls = ["tls-client>=2.0.0,<3"]
+
 [tool.uv]
 # 根项目是「虚拟工作区」，不打包自身；各 service / package 独立成包。
 package = false

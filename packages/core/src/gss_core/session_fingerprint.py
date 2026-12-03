@@ -62,6 +62,7 @@ def normalize_fingerprint(data: Any) -> dict[str, Any]:
         "device_id": ("device_id", "deviceId", "oai-did", "oai_did"),
         "ua": ("ua", "user_agent", "userAgent", "navigator.userAgent"),
         "platform": ("platform", "navigator.platform"),
+        "platform_label": ("platform_label", "platformLabel"),
         "locale": ("locale", "language", "navigator.language"),
         "timezone": ("timezone", "timeZone", "timezone_id", "timezoneId",
                      "intl.timeZone", "resolvedOptions.timeZone"),
@@ -72,7 +73,11 @@ def normalize_fingerprint(data: Any) -> dict[str, Any]:
     numbers = {
         "screen_w": (("screen_w", "screenW", "screen_width", "screenWidth", "screen.width"), 1, 20000),
         "screen_h": (("screen_h", "screenH", "screen_height", "screenHeight", "screen.height"), 1, 20000),
+        "avail_w": (("avail_w", "availWidth", "screen.availWidth", "screen.avail_width"), 1, 20000),
         "avail_h": (("avail_h", "availHeight", "screen.availHeight", "screen.avail_height"), 1, 20000),
+        "max_touch_points": (("max_touch_points", "maxTouchPoints", "navigator.maxTouchPoints"), 0, 100),
+        "color_depth": (("color_depth", "colorDepth", "screen.colorDepth"), 1, 64),
+        "pixel_depth": (("pixel_depth", "pixelDepth", "screen.pixelDepth"), 1, 64),
         "viewport_w": (("viewport_w", "viewport.width", "viewportWidth", "innerWidth"), 1, 20000),
         "viewport_h": (("viewport_h", "viewport.height", "viewportHeight", "innerHeight"), 1, 20000),
         "dpr": (("dpr", "devicePixelRatio", "device_scale_factor", "deviceScaleFactor"), 0.1, 10),
@@ -80,6 +85,7 @@ def normalize_fingerprint(data: Any) -> dict[str, Any]:
         "memory": (("memory", "deviceMemory", "device_memory", "navigator.deviceMemory"), 0.1, 1024),
     }
     hints: dict[str, str] = {}
+    hints_recorded = False
     for source in sources:
         headers = _headers(source.get("headers"))
         for name, paths in strings.items():
@@ -108,9 +114,15 @@ def normalize_fingerprint(data: Any) -> dict[str, Any]:
                      if isinstance(value, str) and value.strip() and "\r" not in value and "\n" not in value]
             if clean:
                 result["languages"] = clean
+        if source.get("client_hints") == {}:
+            hints.clear()
+            hints_recorded = True
         for raw in (headers, _headers(source.get("client_hints")), _headers(source)):
-            hints.update({key: value for key, value in raw.items() if key in _HINT_NAMES})
-    if hints:
+            retained = {key: value for key, value in raw.items() if key in _HINT_NAMES}
+            if retained:
+                hints_recorded = True
+                hints.update(retained)
+    if hints or hints_recorded:
         result["client_hints"] = hints
     if not result.get("locale"):
         if result.get("languages"):

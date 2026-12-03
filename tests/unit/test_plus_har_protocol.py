@@ -139,6 +139,7 @@ class FakeTelemetry:
     def __init__(self, ctx):
         self.ctx = ctx
         self.calls = []
+        self._group_sent = 0
 
     def warm_assets(self):
         self.calls.append(("warm_assets",))
@@ -154,6 +155,17 @@ class FakeTelemetry:
 
     def ces_register(self):
         self.calls.append(("ces",))
+
+    def start_background_to(self, limit, *, http_factory=None):
+        self.calls.append(("background", limit))
+        import threading
+        return threading.Thread(target=lambda: None, daemon=True)
+
+    def wait_until(self, limit, *, min_seconds=0.0, timeout=30.0):
+        self.calls.append(("wait", limit))
+        return {"posts_ok": 0, "posts_failed": 0, "status_counts": {},
+                "deadline_exhausted": False, "aborted_after_failures": False,
+                "last_error_type": None}
 
 
 class Harness(PlusHarProtocol):
@@ -184,7 +196,7 @@ class Harness(PlusHarProtocol):
         return "P1_fixture_token"
 
     def _app(self, method, route, *, json_body=None, params=None, telemetry=None,
-             referer="https://chatgpt.com/"):
+             referer="https://chatgpt.com/", extra_headers=None):
         self.order.append(("app", method, route))
         return self.app.request(method, "https://chatgpt.com" + route, json=json_body, params=params)
 
@@ -201,7 +213,7 @@ def build_harness(**overrides):
         session="raw-session-fixture",
         checkout_url=f"https://chatgpt.com/checkout/{PROCESSOR}/{CHECKOUT_ID}",
         publishable_key="pk_live_fixture",
-        card={"number": "4242424242424242", "cvc": "123", "exp_month": "12", "exp_year": "2040"},
+        card={"number": "4242 4242 4242 4242", "cvc": "123", "exp_month": "12", "exp_year": "2040"},
         billing={"name": "Fixture Holder", "email": "fixture@example.test", "line1": "1 Fixture St",
                  "city": "Portland", "state": "OR", "postal_code": "97211", "country": "US"},
         currency="JPY",
@@ -242,8 +254,8 @@ def test_flow_order_matches_capture():
     assert engine.sentinel_flows == [
         "chatgpt_checkout",          # page boot
         "chatgpt_checkout",          # right after reading the checkout
-        "checkout_session_approval",  # before the app confirm
-        "chatgpt_checkout",
+        "chatgpt_checkout",          # before the app confirm (SO token source)
+        "checkout_session_approval",  # main token for the app confirm
         "checkout_session_approval",  # before the intent confirm
     ]
 
@@ -270,11 +282,11 @@ def test_confirmation_token_body_matches_capture():
     assert form is not None
 
     assert form["payment_method_data[type]"] == ["card"]
-    assert form["payment_method_data[card][number]"] == ["4242424242424242"]
+    assert form["payment_method_data[card][number]"] == ["4242 4242 4242 4242"]
     assert form["payment_method_data[allow_redisplay]"] == ["always"]
-    assert form["payment_method_data[guid]"] == ["NA"]
-    assert form["payment_method_data[muid]"] == ["NA"]
-    assert form["payment_method_data[sid]"] == ["NA"]
+    assert len(form["payment_method_data[guid]"][0]) == 42
+    assert len(form["payment_method_data[muid]"][0]) == 42
+    assert len(form["payment_method_data[sid]"][0]) == 42
     assert form["client_context[payment_method_types][0]"] == ["link"]
     assert form["client_context[payment_method_types][1]"] == ["card"]
     assert form["payment_method_data[radar_options][hcaptcha_token]"] == ["P1_fixture_token"]
@@ -533,10 +545,10 @@ def test_confirm_body_matches_amount(amount_minor, expected_keys):
     (0, "limited", False),
 ])
 def test_confirmation_token_form_matches_capture(amount_minor, redisplay, has_link_signup):
-    """付费走 always+linkSignup；0 元走 limited 且无 linkSignup；遗留指纹均为 NA。"""
+    """Paid/zero redisplay fields remain distinct; IDs belong to this order."""
     engine = PlusHarProtocol(
         client=SimpleNamespace(), session="", checkout_url="", checkout_id=CHECKOUT_ID,
-        publishable_key="pk_fixture", card={"number": "4242424242424242", "cvc": "123",
+        publishable_key="pk_fixture", card={"number": "4242 4242 4242 4242", "cvc": "123",
                                             "exp_month": "11", "exp_year": "28"},
         billing={"line1": "1 Main St", "city": "Portland", "state": "OR",
                  "postal_code": "97211", "country": "US", "name": "Fixture"},
@@ -548,9 +560,9 @@ def test_confirmation_token_form_matches_capture(amount_minor, redisplay, has_li
     assert form["payment_method_data[allow_redisplay]"] == redisplay
     elements = [v for k, v in form.items() if k.endswith("additional_elements][2]")]
     assert ("linkSignup" in elements) is has_link_signup
-    assert form["payment_method_data[guid]"] == "NA"
-    assert form["payment_method_data[muid]"] == "NA"
-    assert form["payment_method_data[sid]"] == "NA"
+    assert len(form["payment_method_data[guid]"]) == 42
+    assert len(form["payment_method_data[muid]"]) == 42
+    assert len(form["payment_method_data[sid]"]) == 42
     assert form["client_context[payment_method_types][0]"] == "link"
     assert form["client_context[payment_method_types][1]"] == "card"
     assert form["payment_method_data[pasted_fields]"] == "number"
@@ -595,3 +607,107 @@ def test_failure_before_quote_does_not_replace_existing_amount_with_zero(monkeyp
     assert result["state"] != "paid"
     assert context["amount_minor"] == 1234
     assert context["amount"] == Decimal("12.34")
+
+
+def _clock_only_engine(context, *, read_only=False):
+    """Construct without a live Session, transport, or verification service."""
+    return PlusHarProtocol(
+        client=SimpleNamespace(), session="", checkout_id=CHECKOUT_ID,
+        publishable_key="pk_fixture", card={"number": "4242424242424242", "cvc": "123",
+                                             "exp_month": "11", "exp_year": "28"},
+        billing={"name": "Fixture", "line1": "1 Fixture St", "city": "Portland",
+                 "state": "OR", "postal_code": "97211", "country": "US"},
+        currency="USD", telemetry="off", read_only=read_only,
+        device=DeviceProfile.random(country="US", seed="clock-fixture"),
+        operation_context=context,
+    )
+
+
+def test_quote_continuation_reuses_first_protocol_time_origin(monkeypatch):
+    import gss_core.plus_har_protocol as module
+    clock = {"value": 1000.0}
+    monkeypatch.setattr(module.time, "time", lambda: clock["value"])
+    context = {}
+    first = _clock_only_engine(context)
+    assert first.t0 == context["har_started_at"] == 1000.0
+    first.amount_minor = 2000
+    first.amount_verified = True
+    first._checkpoint()
+    clock["value"] = 1030.0
+    resumed = _clock_only_engine(context)
+    monkeypatch.setattr(resumed, "_radar_token", lambda: "")
+    form = resumed._confirmation_token_form()
+    assert resumed.t0 == context["har_started_at"] == 1000.0
+    assert form["payment_method_data[time_on_page]"] == "30000"
+    assert "payment_method_data[radar_options][hcaptcha_token]" not in form
+    # Re-entering the same form without elapsed time must not add jitter.
+    assert resumed._confirmation_token_form()["payment_method_data[time_on_page]"] == "30000"
+    assert first.runtime is not resumed.runtime
+
+
+def test_independent_order_gets_an_independent_time_origin(monkeypatch):
+    import gss_core.plus_har_protocol as module
+    monkeypatch.setattr(module.time, "time", lambda: 1000.0)
+    original_context = {}
+    _clock_only_engine(original_context)
+    monkeypatch.setattr(module.time, "time", lambda: 1010.0)
+    separate_context = {}
+    separate = _clock_only_engine(separate_context)
+    assert original_context["har_started_at"] == 1000.0
+    assert separate.t0 == separate_context["har_started_at"] == 1010.0
+
+
+@pytest.mark.parametrize("saved", [None, True, False, "1000", -1, 0, float("nan"), float("inf"),
+                                    1010.0, 10**400, -(10**400)])
+def test_invalid_or_future_time_origin_is_repaired_once(monkeypatch, saved):
+    import gss_core.plus_har_protocol as module
+    monkeypatch.setattr(module.time, "time", lambda: 1000.0)
+    context = {"har_started_at": saved}
+    engine = _clock_only_engine(context)
+    assert engine.t0 == context["har_started_at"] == 1000.0
+    monkeypatch.setattr(module.time, "time", lambda: 1001.0)
+    assert _clock_only_engine(context).t0 == 1000.0
+
+
+def test_read_only_request_does_not_initialize_a_saved_time_origin(monkeypatch):
+    import gss_core.plus_har_protocol as module
+    monkeypatch.setattr(module.time, "time", lambda: 1000.0)
+    context = {}
+    engine = _clock_only_engine(context, read_only=True)
+    assert engine.t0 == 1000.0
+    assert "har_started_at" not in context
+    saved_context = {"har_started_at": 900.0}
+    assert _clock_only_engine(saved_context, read_only=True).t0 == 900.0
+    assert saved_context["har_started_at"] == 900.0
+
+
+@pytest.mark.parametrize("saved", ["not-a-time", float("nan"), 1010.0])
+def test_read_only_invalid_origin_is_preserved_until_writable_attempt(monkeypatch, saved):
+    import gss_core.plus_har_protocol as module
+    monkeypatch.setattr(module.time, "time", lambda: 1000.0)
+    context = {"har_started_at": saved}
+    inspected = _clock_only_engine(context, read_only=True)
+    assert inspected.t0 == 1000.0
+    assert context["har_started_at"] is saved
+    writable = _clock_only_engine(context)
+    assert writable.t0 == context["har_started_at"] == 1000.0
+
+
+def test_clock_rollback_never_sends_negative_elapsed_time(monkeypatch):
+    import gss_core.plus_har_protocol as module
+    monkeypatch.setattr(module.time, "time", lambda: 1000.0)
+    engine = _clock_only_engine({})
+    monkeypatch.setattr(engine, "_radar_token", lambda: "")
+    monkeypatch.setattr(module.time, "time", lambda: 999.0)
+    assert engine._confirmation_token_form()["payment_method_data[time_on_page]"] == "0"
+
+
+def test_latest_capture_field_is_preserved_with_real_current_token_source(monkeypatch):
+    engine = _clock_only_engine({})
+    engine.telemetry = FakeTelemetry(SimpleNamespace(hcaptcha_token=""))
+    calls = []
+    monkeypatch.setattr(engine, "_radar_token", lambda: calls.append(True) or "P1_fixture_current")
+    form = engine._confirmation_token_form()
+    assert calls == [True]
+    assert form["payment_method_data[radar_options][hcaptcha_token]"] == "P1_fixture_current"
+    assert engine.telemetry.ctx.hcaptcha_token == "P1_fixture_current"

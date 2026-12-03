@@ -1,5 +1,6 @@
 """Team selects a live proxy before checkout and preserves it privately."""
 import asyncio
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -130,12 +131,22 @@ def test_plus_path_does_not_add_team_preflight(monkeypatch):
 def test_preflight_uses_proxy_and_accepts_unauthenticated_stripe_response(monkeypatch,http_status,expected):
     calls=[]
     class HTTP:
-        def get(self,url,**kw): calls.append((url,kw)); return SimpleNamespace(status_code=http_status)
+        def __init__(self): self.headers = {}
+        def get(self,url,**kw):
+            assert self.headers["User-Agent"] == ua
+            assert "Authorization" not in self.headers and "Cookie" not in self.headers
+            calls.append((url,kw))
+            return SimpleNamespace(status_code=http_status)
         def close(self): calls.append("closed")
     def session(**kw):
         assert kw["proxy"] == "http://fixture.invalid:3010"
         assert kw["timeout"] == 8
+        assert kw["impersonate"] == "chrome136"
         return HTTP()
+    ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/136.0.7103.114 Safari/537.36"
+    exported = json.dumps({"accessToken": "fixture-access", "fingerprint": {"ua": ua}})
+    monkeypatch.delenv("GSS_LLM_SOLVER_URL", raising=False)
     monkeypatch.setattr("gss_core.chatgpt._new_session",session)
-    assert _probe_stripe_proxy("http://fixture.invalid:3010") is expected
+    assert _probe_stripe_proxy("http://fixture.invalid:3010", session=exported, country="EG") is expected
+    assert calls[0][1]["timeout"] == 8
     assert calls[-1] == "closed"
