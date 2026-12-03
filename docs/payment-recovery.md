@@ -1,6 +1,6 @@
 # Plus HAR 支付恢复与防重放修复
 
-本次修复针对两个已离线复现的问题：付款后的查询丢失 payment 阶段／Intent 状态，以及 checkout 延迟更新时重复 POST 再次创建 ctoken、再次确认 Intent。已发布到 https://plus.jsontrade.com，生产版本为 `20261115T140212Z`；实际生产依赖栈下 441 项回归通过，服务端鉴权健康与静态资源检查通过，完整记录见[生产部署记录](</Users/rhywun/Desktop/直卡协议/artifacts/production-release/deployment-status.json>)。
+本次修复针对两个已离线复现的问题：付款后的查询丢失 payment 阶段／Intent 状态，以及 checkout 延迟更新时重复 POST 再次创建 ctoken、再次确认 Intent。已发布到 https://plus.jsontrade.com，生产版本为 `20261115T140212Z`；实际生产依赖栈下 441 项回归通过，服务端鉴权健康与静态资源检查通过，完整记录见[生产部署记录](</Users/rhywun/Desktop/直卡支付协议/artifacts/production-release/deployment-status.json>)。
 
 ## 金融写入边界
 
@@ -50,4 +50,4 @@
 
 完整回归：后台 **441** 项通过，前端 **23** 项通过，TypeScript 与 Vite 构建通过。新增后台恢复检查 34 项、前端检查 2 项；无失败、无错误、无跳过。
 
-离线检查阶段未提交真实付款。本次生产部署已完成一次 API 重载，运行配置与凭据保留，旧的进程内订单／重登缓存随重载释放；本轮部署未提交真实付款。机器可读结果与当前源文件摘要见[验证记录](</Users/rhywun/Desktop/直卡协议/artifacts/har-audit-20261114-half/payment-recovery-verification.json>)，完整后端结果见[回归 XML](</Users/rhywun/Desktop/直卡协议/artifacts/har-audit-20261114-half/payment-recovery-tests.xml>)。主要实现为[协议状态机](</Users/rhywun/Desktop/直卡协议/packages/core/src/gss_core/plus_har_protocol.py>)、[API 状态映射](</Users/rhywun/Desktop/直卡协议/services/api/src/gss_api/routers/protocol_cards.py>)和[前端续跑判定](</Users/rhywun/Desktop/直卡协议/apps/web/src/card-payment/protocolBind.ts>)。
+离线检查阶段未提交真实付款。本次生产部署已完成一次 API 重载，运行配置与凭据保留，旧的进程内订单／重登缓存随重载释放；本轮部署未提交真实付款。机器可读结果与当前源文件摘要见[验证记录](</Users/rhywun/Desktop/直卡支付协议/artifacts/har-audit-20261114-half/payment-recovery-verification.json>)，完整后端结果见[回归 XML](</Users/rhywun/Desktop/直卡支付协议/artifacts/har-audit-20261114-half/payment-recovery-tests.xml>)。主要实现为[协议状态机](</Users/rhywun/Desktop/直卡支付协议/packages/core/src/gss_core/plus_har_protocol.py>)、[API 状态映射](</Users/rhywun/Desktop/直卡支付协议/services/api/src/gss_api/routers/protocol_cards.py>)和[前端续跑判定](</Users/rhywun/Desktop/直卡支付协议/apps/web/src/card-payment/protocolBind.ts>)。

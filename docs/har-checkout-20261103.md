@@ -1,6 +1,6 @@
 # 2026-11-03 HAR 核对：支付链路、遥测与字段
 
-> 历史核对快照：本文件保留前一轮 11 月 3 日 Team 捕获的结论。用户随后指定了 11 月 14 日 Plus 半价捕获，本地已据此继续更新，当前状态见[最新报告](</Users/rhywun/Desktop/直卡协议/docs/har-checkout-20261114-half.md>)。
+> 历史核对快照：本文件保留前一轮 11 月 3 日 Team 捕获的结论。用户随后指定了 11 月 14 日 Plus 半价捕获，本地已据此继续更新，当前状态见[最新报告](</Users/rhywun/Desktop/直卡支付协议/docs/har-checkout-20261114-half.md>)。
 
 核对日期：2026-11-15。
 
@@ -25,9 +25,9 @@
 原文件超过 REA 的 32 MiB 输入预算，因此先使用流式解析读取完整 807 条记录，再将 27 条核心支付记录脱敏后交给 REA CLI 6.3.0：
 
 - REA Evidence：`ev_7f2825ae727e8e58c7e7681fa22762db811873675f110e70c967b82683a77489`。
-- [脱敏支付子集](</Users/rhywun/Desktop/直卡协议/artifacts/har-audit-20261103/payment-subset.har.json>)，292,888 字节，SHA-256 `b82561d8231a7939d902d572aac484d8ff9d03c9edf8774312e24fa2dff8eb68`。
-- [完整 REA 证据](</Users/rhywun/Desktop/直卡协议/artifacts/har-audit-20261103/rea-evidence.json>)。
-- [全量结构核对数据](</Users/rhywun/Desktop/直卡协议/artifacts/har-audit-20261103/audit.json>)，包含核心请求字段、查询参数、事件名称与字段集合、CES 事件类型。
+- [脱敏支付子集](</Users/rhywun/Desktop/直卡支付协议/artifacts/har-audit-20261103/payment-subset.har.json>)，292,888 字节，SHA-256 `b82561d8231a7939d902d572aac484d8ff9d03c9edf8774312e24fa2dff8eb68`。
+- [完整 REA 证据](</Users/rhywun/Desktop/直卡支付协议/artifacts/har-audit-20261103/rea-evidence.json>)。
+- [全量结构核对数据](</Users/rhywun/Desktop/直卡支付协议/artifacts/har-audit-20261103/audit.json>)，包含核心请求字段、查询参数、事件名称与字段集合、CES 事件类型。
 
 本报告中的 HAR 序号均从 1 开始。子集通过 `_sourceOrdinal` 保留原序号；REA 子集内的 ordinal 从 0 开始，两者通过核对数据中的映射关联。
 
@@ -49,7 +49,7 @@
 
 当前 Plus 主入口使用 `oaics_` 分支：税费重算、`confirmation_tokens`、ChatGPT checkout confirm、PaymentIntent 或 SetupIntent confirm。该分支与这份 `cs_` 捕获不是同一套支付契约。
 
-[当前分流实现](</Users/rhywun/Desktop/直卡协议/packages/core/src/gss_core/checkout_protocol.py#L294>)对 `oaics_` 默认进入 HAR 引擎；`cs_` 进入保留的旧分支检查。核心库虽然保留 [Stripe Custom Checkout 辅助函数](</Users/rhywun/Desktop/直卡协议/packages/core/src/gss_core/chatgpt.py#L1586>)，这不代表当前 Plus 页面已逐步执行本捕获中的全部请求。
+[当前分流实现](</Users/rhywun/Desktop/直卡支付协议/packages/core/src/gss_core/checkout_protocol.py#L294>)对 `oaics_` 默认进入 HAR 引擎；`cs_` 进入保留的旧分支检查。核心库虽然保留 [Stripe Custom Checkout 辅助函数](</Users/rhywun/Desktop/直卡支付协议/packages/core/src/gss_core/chatgpt.py#L1586>)，这不代表当前 Plus 页面已逐步执行本捕获中的全部请求。
 
 本轮没有恢复已经下线的 Team 产品入口，也没有把 Team 的批准流程覆盖到 Plus。
 
@@ -57,11 +57,11 @@
 
 | 项目 | 11 月 3 日捕获 | 当前实现及结论 |
 |---|---|---|
-| 事件目录来源 | 本报告的 `04a0d37b...` 捕获 | [当前目录](</Users/rhywun/Desktop/直卡协议/packages/core/src/gss_core/stripe_events.json>)仍标记 `230330059d...`，即 10 月 29 日 Plus 捕获；未整体重提取 |
+| 事件目录来源 | 本报告的 `04a0d37b...` 捕获 | [当前目录](</Users/rhywun/Desktop/直卡支付协议/packages/core/src/gss_core/stripe_events.json>)仍标记 `230330059d...`，即 10 月 29 日 Plus 捕获；未整体重提取 |
 | Stripe 事件批次 | 128 个 `r.stripe.com/b` 请求 | 原目录 88 批、291 条；新捕获记录 453 条、155 种事件名 |
 | 事件名称 | 110 种与旧目录共有；另有 45 种新出现，36 种旧名称未出现 | 说明捕获内容与分支有变化；数量差异本身不是缺发请求的证明 |
 | 共同事件字段 | 110 种共同事件的字段集合都有差异 | 常见新增字段为 `checkout_session_id`、`checkout_config_id`、`ui_mode`；部分差异属于 Custom Checkout 分支或浏览器能力 |
-| 分阶段发送 | 新捕获核心提交在 306、批准在 338、挑战验证在 370 | [阶段常量](</Users/rhywun/Desktop/直卡协议/packages/core/src/gss_core/har_telemetry.py#L44>)仍按 10 月 29 日目录的 98/160/215/266/293/329/343 分组；未重映射为本捕获的业务阶段 |
+| 分阶段发送 | 新捕获核心提交在 306、批准在 338、挑战验证在 370 | [阶段常量](</Users/rhywun/Desktop/直卡支付协议/packages/core/src/gss_core/har_telemetry.py#L44>)仍按 10 月 29 日目录的 98/160/215/266/293/329/343 分组；未重映射为本捕获的业务阶段 |
 | 指纹端点 | 本捕获没有 `m.stripe.com/6` 请求，但有 `m.stripe.network/inner.html` | 当前注册流程主动发 4 次指纹/鼠标信号，完成后还有 2 次心跳；与本捕获不一致。这个负结果只限本捕获，不能推断该端点已在所有浏览器停用 |
 | CES SDK | `javascript-client-react`，`3.35.1` | 当前 SDK 类型与版本一致 |
 | CES 注册 | 18 个 `/ces/v1/rgstr`，全部成功解析请求结构，含压缩请求 | 当前只显式构造一个 viewport resize 事件；缺少本捕获中多种付款语义事件 |
@@ -82,7 +82,7 @@
 | 364 | `ChatgptCheckoutBillingAddressInfoCompleted`、`ChatgptCheckoutPaymentMethodInfoCompleted`、`ChatgptCheckoutSubscribeClickAttempt` |
 | 479、648 | `ChatgptCheckoutPaymentSuccessPage` |
 
-当前 [CES 构造函数](</Users/rhywun/Desktop/直卡协议/packages/core/src/gss_core/har_telemetry.py#L387>)主要发送 `CodexAppWindowViewportResized`；本捕获也包含这个事件，但它不能代替地址完成、付款资料完成、提交和成功页这些事件。
+当前 [CES 构造函数](</Users/rhywun/Desktop/直卡支付协议/packages/core/src/gss_core/har_telemetry.py#L387>)主要发送 `CodexAppWindowViewportResized`；本捕获也包含这个事件，但它不能代替地址完成、付款资料完成、提交和成功页这些事件。
 
 该函数还随机生成 `userID`、`appVersion` 和 ads segment 值。这些字段的数据来源尚未完整继承真实会话/前端上下文；会话 UA 与设备 ID 的导入修复，并没有同步解决这些遥测身份字段。
 
@@ -104,9 +104,9 @@
 
 | 字段/步骤 | 本捕获 | 当前 Plus 实现 |
 |---|---|---|
-| Stripe.js 构建标识 | 主要 SDK 事件及付款 user agent 使用 `53a4eba35f` | [版本方法](</Users/rhywun/Desktop/直卡协议/packages/core/src/gss_core/har_device.py#L478>)对设备标识做哈希，结果不是实际 SDK 构建号；待修正其真实数据来源 |
-| 浏览器类型 | Firefox 159.0 | [事件填充](</Users/rhywun/Desktop/直卡协议/packages/core/src/gss_core/har_telemetry.py#L294>)固定 `browserFamily=Chrome`；应跟随本次会话，而非直接把 HAR 的 Firefox 强加给 Chrome 会话 |
-| 挑战验证 UA | 捕获使用本次 Firefox UA | [验证辅助函数](</Users/rhywun/Desktop/直卡协议/packages/core/src/gss_core/captcha.py>)仍显式使用 `DEFAULT_UA`；本轮只修正 ekey 字段，未重构其会话头传递接口 |
+| Stripe.js 构建标识 | 主要 SDK 事件及付款 user agent 使用 `53a4eba35f` | [版本方法](</Users/rhywun/Desktop/直卡支付协议/packages/core/src/gss_core/har_device.py#L478>)对设备标识做哈希，结果不是实际 SDK 构建号；待修正其真实数据来源 |
+| 浏览器类型 | Firefox 159.0 | [事件填充](</Users/rhywun/Desktop/直卡支付协议/packages/core/src/gss_core/har_telemetry.py#L294>)固定 `browserFamily=Chrome`；应跟随本次会话，而非直接把 HAR 的 Firefox 强加给 Chrome 会话 |
+| 挑战验证 UA | 捕获使用本次 Firefox UA | [验证辅助函数](</Users/rhywun/Desktop/直卡支付协议/packages/core/src/gss_core/captcha.py>)仍显式使用 `DEFAULT_UA`；本轮只修正 ekey 字段，未重构其会话头传递接口 |
 | Payment Page 版本 | Basil 加 `checkout_server_update_beta` 与 `checkout_manual_approval_preview` | Plus 使用自己的 Basil/确认令牌分支；核心库另有带这些 beta 的 Custom Checkout 常量，不能跨分支直接替换 |
 | 归因字段 | Payment Page confirm 顶层 `merchant_integration_source=checkout`、version `custom`；卡片侧 source `elements`、version `2021`；selection flow `automatic` | Plus ctoken 分支为 Elements/`2021`、`merchant_specified`，属于不同契约 |
 | 支付对象 | Payment Page confirm 内联卡片数据 | Plus 先创建确认令牌 |
@@ -122,7 +122,7 @@
 
 新捕获的 16 个 `rum.stripejs` 都使用 `version="3"`。进一步回查原 Plus 捕获，7 个 RUM 事件同样使用 `3`，原序号为 147、185、190、204、274、315、334。
 
-旧[提取脚本](</Users/rhywun/Desktop/直卡协议/scripts/har_extract_stripe_events.py>)对所有 `version` 一律替换成 SDK 占位符，运行时又被设备哈希替换。
+旧[提取脚本](</Users/rhywun/Desktop/直卡支付协议/scripts/har_extract_stripe_events.py>)对所有 `version` 一律替换成 SDK 占位符，运行时又被设备哈希替换。
 
 修正内容：
 
@@ -135,7 +135,7 @@
 
 本捕获序号 370 的真实 HTTP 请求字段为 `challenge_response_ekey`。
 
-旧[验证辅助函数](</Users/rhywun/Desktop/直卡协议/packages/core/src/gss_core/captcha.py>)在可选开关下发的是 `captcha_response_key`。这是 iframe 消息层的名称，与实际 HTTP 参数不同。
+旧[验证辅助函数](</Users/rhywun/Desktop/直卡支付协议/packages/core/src/gss_core/captcha.py>)在可选开关下发的是 `captcha_response_key`。这是 iframe 消息层的名称，与实际 HTTP 参数不同。
 
 修正内容：已有 ekey 时按 HTTP 字段名传入 `challenge_response_ekey`；没有 ekey 时省略该字段。旧开关不再触发错误参数。这里仅修正现有输入的序列化，没有增加验证码求解方式，也没有复用抓包中的 token。
 
@@ -149,9 +149,9 @@
 
 新增回归覆盖 RUM 的实际输出版本与提取过程，挑战验证覆盖 ekey 的正确字段名、空值省略和旧开关场景。
 
-[生产文件核对](</Users/rhywun/Desktop/直卡协议/artifacts/har-audit-20261103/deployment.json>)记录了生产磁盘文件与本地文件的校验和。核查前六个支付/遥测模块一致，证实旧事件目录也存在于生产目录。本轮的局部修正尚未部署；未重启生产 API，未创建新支付或回放历史付款。
+[生产文件核对](</Users/rhywun/Desktop/直卡支付协议/artifacts/har-audit-20261103/deployment.json>)记录了生产磁盘文件与本地文件的校验和。核查前六个支付/遥测模块一致，证实旧事件目录也存在于生产目录。本轮的局部修正尚未部署；未重启生产 API，未创建新支付或回放历史付款。
 
-[验证记录](</Users/rhywun/Desktop/直卡协议/artifacts/har-audit-20261103/verification.json>)包含原始文件摘要、子集摘要检查、输出中凭据形态检查和测试范围。
+[验证记录](</Users/rhywun/Desktop/直卡支付协议/artifacts/har-audit-20261103/verification.json>)包含原始文件摘要、子集摘要检查、输出中凭据形态检查和测试范围。
 
 ## 7. 结论边界
 

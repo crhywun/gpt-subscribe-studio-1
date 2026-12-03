@@ -1,8 +1,8 @@
 # Plus 协议模式：当前基准与历史映射
 
-> 当前本地基准已更新为用户提供的 2026-11-14 PH 半价 Plus HAR：Stripe 目录 89 批／271 条／137 种，SDK 构建 334e88f07c，Statsig 4.0.0。支付字段、0 元报价边界见[最新核对报告](</Users/rhywun/Desktop/直卡协议/docs/har-checkout-20261114-half.md>)；真实付款事件、HTTP／浏览器性能与三条 CES 封包现已[接入本地支付流程](</Users/rhywun/Desktop/直卡协议/docs/checkout-telemetry-runtime.md>)，原目录不再作为运行事件回放；现已发布生产版本 `20261115T140212Z`，见[部署与验证记录](</Users/rhywun/Desktop/直卡协议/artifacts/production-release/deployment-status.json>)。
+> 当前本地基准已更新为用户提供的 2026-11-14 PH 半价 Plus HAR：Stripe 目录 89 批／271 条／137 种，SDK 构建 334e88f07c，Statsig 4.0.0。支付字段、0 元报价边界见[最新核对报告](</Users/rhywun/Desktop/直卡支付协议/docs/har-checkout-20261114-half.md>)；真实付款事件、HTTP／浏览器性能与三条 CES 封包现已[接入本地支付流程](</Users/rhywun/Desktop/直卡支付协议/docs/checkout-telemetry-runtime.md>)，原目录不再作为运行事件回放；现已发布生产版本 `20261115T140212Z`，见[部署与验证记录](</Users/rhywun/Desktop/直卡支付协议/artifacts/production-release/deployment-status.json>)。
 >
-> 以下保留 10 月 29 日的历史映射。11 月 3 日 Team 抓包另见[上一轮快照](</Users/rhywun/Desktop/直卡协议/docs/har-checkout-20261103.md>)，不再作为当前 Plus 的新基准。
+> 以下保留 10 月 29 日的历史映射。11 月 3 日 Team 抓包另见[上一轮快照](</Users/rhywun/Desktop/直卡支付协议/docs/har-checkout-20261103.md>)，不再作为当前 Plus 的新基准。
 >
 > 下文的入口、输入框模式与设备默认行为包含历史说明。当前前端仅保留 Plus 协议流程，会话设备字段以导入值优先；不能把历史映射表当作当前线上逐请求验证结果。
 

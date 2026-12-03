@@ -2,7 +2,7 @@
 
 核对日期：2026-11-15。
 
-这份捕获与当前 Plus 主链匹配：PH／PHP、50% 优惠、`oaics_` 结账、非零 PaymentIntent，最终 Plus 生效。本轮已按它更新本地支付字段和 Stripe 事件契约，并修正报价边界。后续已将实际前端付款事件、协议 HTTP 计时、statsc 指标与条件 intake 日志／报告接入本地支付流程，运行路径已退出历史 SDK／RUM 回放。当前已发布生产版本 `20261115T140212Z`，本轮部署未提交真实付款；[部署与回滚记录](</Users/rhywun/Desktop/直卡协议/artifacts/production-release/deployment-status.json>)、实现与运行边界见[付款遥测接入说明](</Users/rhywun/Desktop/直卡协议/docs/checkout-telemetry-runtime.md>)。
+这份捕获与当前 Plus 主链匹配：PH／PHP、50% 优惠、`oaics_` 结账、非零 PaymentIntent，最终 Plus 生效。本轮已按它更新本地支付字段和 Stripe 事件契约，并修正报价边界。后续已将实际前端付款事件、协议 HTTP 计时、statsc 指标与条件 intake 日志／报告接入本地支付流程，运行路径已退出历史 SDK／RUM 回放。当前已发布生产版本 `20261115T140212Z`，本轮部署未提交真实付款；[部署与回滚记录](</Users/rhywun/Desktop/直卡支付协议/artifacts/production-release/deployment-status.json>)、实现与运行边界见[付款遥测接入说明](</Users/rhywun/Desktop/直卡支付协议/docs/checkout-telemetry-runtime.md>)。
 
 ## 1. 证据与实际金额
 
@@ -25,9 +25,9 @@
 原文件超过 REA 的 32 MiB 输入预算，因此完整流式解析 573 条记录，再对 18 条核心记录生成脱敏子集。历史卡片、Cookie、授权凭据和安全令牌未被回放。
 
 - REA Evidence：`ev_b6e9251aef4fcd97228c6fb6ee42755d241cab6ebe0d57adc627eaf748556e83`。
-- [REA 完整证据](</Users/rhywun/Desktop/直卡协议/artifacts/har-audit-20261114-half/rea-evidence.json>)。
-- [脱敏支付子集](</Users/rhywun/Desktop/直卡协议/artifacts/har-audit-20261114-half/payment-subset.har.json>)：151,131 字节，SHA-256 `f2b1bace63037754e34c786e4a3292b0adb7dc5506011432eedd9ad4f6dd1966`。
-- [请求与事件结构](</Users/rhywun/Desktop/直卡协议/artifacts/har-audit-20261114-half/audit.json>)。其中 `current_catalog` 是修改前快照，`catalog_after_update` 是修改后的目录信息。
+- [REA 完整证据](</Users/rhywun/Desktop/直卡支付协议/artifacts/har-audit-20261114-half/rea-evidence.json>)。
+- [脱敏支付子集](</Users/rhywun/Desktop/直卡支付协议/artifacts/har-audit-20261114-half/payment-subset.har.json>)：151,131 字节，SHA-256 `f2b1bace63037754e34c786e4a3292b0adb7dc5506011432eedd9ad4f6dd1966`。
+- [请求与事件结构](</Users/rhywun/Desktop/直卡支付协议/artifacts/har-audit-20261114-half/audit.json>)。其中 `current_catalog` 是修改前快照，`catalog_after_update` 是修改后的目录信息。
 
 下列序号均为原 HAR 从 1 开始的记录序号。子集通过 `_sourceOrdinal` 保留映射，REA 子集自身使用从 0 开始的序号。REA 是保留捕获的结构证据，不提供本轮线上执行归属证明。
 
@@ -54,7 +54,7 @@
 
 ### 支付字段和会话连续性
 
-[Plus 协议实现](</Users/rhywun/Desktop/直卡协议/packages/core/src/gss_core/plus_har_protocol.py>)完成以下调整：
+[Plus 协议实现](</Users/rhywun/Desktop/直卡支付协议/packages/core/src/gss_core/plus_har_protocol.py>)完成以下调整：
 
 - 税后刷新携带首次 Elements 响应的 `session_id`，避免丢失同一逻辑会话的引用。
 - 首次初始化保留顶层币种，并转发本次结账响应中的 custom payment method 配置 ID；刷新时使用 deferred-intent 币种和会话 ID，与本捕获的字段分工一致。
@@ -64,9 +64,9 @@
 
 ### Stripe 事件目录、版本和字段
 
-[事件目录](</Users/rhywun/Desktop/直卡协议/packages/core/src/gss_core/stripe_events.json>)从 10 月 29 日的 88 批／291 条／146 种，更新为本捕获的 **89 批／271 条／137 种**，来源摘要也已切换。
+[事件目录](</Users/rhywun/Desktop/直卡支付协议/packages/core/src/gss_core/stripe_events.json>)从 10 月 29 日的 88 批／291 条／146 种，更新为本捕获的 **89 批／271 条／137 种**，来源摘要也已切换。
 
-[提取脚本](</Users/rhywun/Desktop/直卡协议/scripts/har_extract_stripe_events.py>)和[发送器](</Users/rhywun/Desktop/直卡协议/packages/core/src/gss_core/har_telemetry.py>)同时修正：
+[提取脚本](</Users/rhywun/Desktop/直卡支付协议/scripts/har_extract_stripe_events.py>)和[发送器](</Users/rhywun/Desktop/直卡支付协议/packages/core/src/gss_core/har_telemetry.py>)同时修正：
 
 - 用显式 `omit` 记录事件中缺少的默认字段，避免把第一个事件的字段错误补到其他事件类型。本捕获有 270 条事件需要这种差异表示。
 - `options-amount`、`options-currency`、`options-locale`、`options-country` 绑定当前上下文，消除旧 JPY 金额/币种写死的问题。
@@ -119,7 +119,7 @@
 
 追加封包核查：原序号 262／266／277 的 intake 是 `application/reports+json`，共 6 条 `csp-violation` 报告；319／323 是 `text/plain` JSON 刷新结果日志（`operation=refresh`），504 是两行 JSONL 权限观察日志。后两类运行记录也不代表固定付款步骤。把 6 个 intake 请求全部视为每笔付款应补齐的事件并不准确。
 
-`statsc/flush` 的实际结构为 `counters`、`histograms` 和 `client_type`；捕获中确有付款确认、Stripe 客户端操作和耗时指标。详见[逐通道结构与指标名](</Users/rhywun/Desktop/直卡协议/artifacts/har-audit-20261114-half/ces-rum-channel-detail.json>)。追加 REA Evidence 为 `ev_12e4cf0a409e582ed41c9bc7c63d8fa015813c7d365dc12ce5b70fbe2898ca0a`，覆盖 27 条脱敏记录，仅作为历史结构证据。
+`statsc/flush` 的实际结构为 `counters`、`histograms` 和 `client_type`；捕获中确有付款确认、Stripe 客户端操作和耗时指标。详见[逐通道结构与指标名](</Users/rhywun/Desktop/直卡支付协议/artifacts/har-audit-20261114-half/ces-rum-channel-detail.json>)。追加 REA Evidence 为 `ev_12e4cf0a409e582ed41c9bc7c63d8fa015813c7d365dc12ce5b70fbe2898ca0a`，覆盖 27 条脱敏记录，仅作为历史结构证据。
 
 7 条原生 RUM 的 start/end 为 epoch 毫秒量级，resourceTiming 各阶段则是相对时钟数值。本地运行路径现已停止发送这些历史值，改采真实协议 HTTP 的单调时钟耗时与 libcurl 阶段，前端另采本项目 API 的 ResourceTiming 和 performance.timeOrigin。纯协议 Stripe 请求保留 protocol 来源，不冒充 Stripe iframe 的浏览器资源。前端实验分组、真实浏览器执行与服务商内部摄取仍以实际运行证据为准。
 
@@ -127,16 +127,16 @@
 
 ## 6. 验证与部署
 
-**状态恢复与防重放修复后：后台 441 项、前端 23 项通过，TypeScript 与 Vite 构建通过。** 原查询阶段丢失与重复金融写请求已补保护；原步骤发出前保存边界，延迟结果走查询，明确未发送的步骤经核实后续跑。见[修复说明](</Users/rhywun/Desktop/直卡协议/docs/payment-recovery.md>)与[最新验证](</Users/rhywun/Desktop/直卡协议/artifacts/har-audit-20261114-half/payment-recovery-verification.json>)。生产已发布 `20261115T140212Z`，实际生产依赖栈下 441 项通过，公网鉴权健康、静态资源哈希和只读付款路由均已核验；见[部署记录](</Users/rhywun/Desktop/直卡协议/artifacts/production-release/deployment-status.json>)。
+**状态恢复与防重放修复后：后台 441 项、前端 23 项通过，TypeScript 与 Vite 构建通过。** 原查询阶段丢失与重复金融写请求已补保护；原步骤发出前保存边界，延迟结果走查询，明确未发送的步骤经核实后续跑。见[修复说明](</Users/rhywun/Desktop/直卡支付协议/docs/payment-recovery.md>)与[最新验证](</Users/rhywun/Desktop/直卡支付协议/artifacts/har-audit-20261114-half/payment-recovery-verification.json>)。生产已发布 `20261115T140212Z`，实际生产依赖栈下 441 项通过，公网鉴权健康、静态资源哈希和只读付款路由均已核验；见[部署记录](</Users/rhywun/Desktop/直卡支付协议/artifacts/production-release/deployment-status.json>)。
 
-**付款遥测接入后的后端完整回归：407 项通过，0 失败、0 错误、0 跳过；前端 21 项通过，TypeScript 检查与 Vite 构建通过。** 实际 curl_cffi 对本机 HTTP 接收器的检查覆盖 gzip 事件、指标、JSONL 日志、CSP 报告和 202 确认，详见[增量验证](</Users/rhywun/Desktop/直卡协议/artifacts/har-audit-20261114-half/telemetry-runtime-verification.json>)与[完整回归 XML](</Users/rhywun/Desktop/直卡协议/artifacts/har-audit-20261114-half/telemetry-runtime-tests.xml>)。
+**付款遥测接入后的后端完整回归：407 项通过，0 失败、0 错误、0 跳过；前端 21 项通过，TypeScript 检查与 Vite 构建通过。** 实际 curl_cffi 对本机 HTTP 接收器的检查覆盖 gzip 事件、指标、JSONL 日志、CSP 报告和 202 确认，详见[增量验证](</Users/rhywun/Desktop/直卡支付协议/artifacts/har-audit-20261114-half/telemetry-runtime-verification.json>)与[完整回归 XML](</Users/rhywun/Desktop/直卡支付协议/artifacts/har-audit-20261114-half/telemetry-runtime-tests.xml>)。
 
 首次字段对齐阶段为 391 项通过：
 
-执行 `.venv/bin/python -m pytest -q tests/unit tests/integration`，机器可读结果保存在[测试报告](</Users/rhywun/Desktop/直卡协议/artifacts/har-audit-20261114-half/tests.xml>)。回归覆盖 SDK4 封包、真实身份来源、未知字段省略、当前金额/币种、原会话 UA、Elements 复用、RUM 版本、0 元确认上限和报价回写。
+执行 `.venv/bin/python -m pytest -q tests/unit tests/integration`，机器可读结果保存在[测试报告](</Users/rhywun/Desktop/直卡支付协议/artifacts/har-audit-20261114-half/tests.xml>)。回归覆盖 SDK4 封包、真实身份来源、未知字段省略、当前金额/币种、原会话 UA、Elements 复用、RUM 版本、0 元确认上限和报价回写。
 
-[目录契约核对](</Users/rhywun/Desktop/直卡协议/artifacts/har-audit-20261114-half/catalog-contract.json>)逐条重建并核对了 271 个脱敏事件，检查了 881 个候选敏感字符串。SDK selector 定义与 `email_source=default_value` 按公共配置识别；检查范围内没有历史凭据字面量进入目录。
+[目录契约核对](</Users/rhywun/Desktop/直卡支付协议/artifacts/har-audit-20261114-half/catalog-contract.json>)逐条重建并核对了 271 个脱敏事件，检查了 881 个候选敏感字符串。SDK selector 定义与 `email_source=default_value` 按公共配置识别；检查范围内没有历史凭据字面量进入目录。
 
-[早期部署核对](</Users/rhywun/Desktop/直卡协议/artifacts/har-audit-20261114-half/deployment.json>)保留此前只读快照，当时 API PID 为 623024；本次已将完整修复发布到生产，API PID 更新为 637096，104 个发布文件与运行配置保留检查通过，备份与完整验证见[当前部署记录](</Users/rhywun/Desktop/直卡协议/artifacts/production-release/deployment-status.json>)。本轮部署未发起真实付款。
+[早期部署核对](</Users/rhywun/Desktop/直卡支付协议/artifacts/har-audit-20261114-half/deployment.json>)保留此前只读快照，当时 API PID 为 623024；本次已将完整修复发布到生产，API PID 更新为 637096，104 个发布文件与运行配置保留检查通过，备份与完整验证见[当前部署记录](</Users/rhywun/Desktop/直卡支付协议/artifacts/production-release/deployment-status.json>)。本轮部署未发起真实付款。
 
-首次核对时的本地／生产差异包括支付协议、设备元数据、遥测发送器、事件目录和上一轮 ekey 辅助函数；本次又新增了前后端遥测采集器、事件端点和真实 UI 触发，均未部署。具体摘要与测试范围见[最终验证记录](</Users/rhywun/Desktop/直卡协议/artifacts/har-audit-20261114-half/verification.json>)。
+首次核对时的本地／生产差异包括支付协议、设备元数据、遥测发送器、事件目录和上一轮 ekey 辅助函数；本次又新增了前后端遥测采集器、事件端点和真实 UI 触发，均未部署。具体摘要与测试范围见[最终验证记录](</Users/rhywun/Desktop/直卡支付协议/artifacts/har-audit-20261114-half/verification.json>)。

@@ -40,7 +40,7 @@ Stripe HTTP 操作额外使用 `stripe_client_operation_started`、`stripe_clien
 
 ## API
 
-`POST /api/orders/{id}/bind-and-pay-protocol` 新增可选 UUID 字段 `attempt_id`、`document_id`，原调用保持兼容。结果附 `telemetry` 摘要；状态查询沿用该尝试。后续已补[状态恢复与金融写操作防重放](</Users/rhywun/Desktop/直卡协议/docs/payment-recovery.md>)：后台仅对核实未发出的原步骤返回 `resume_allowed=true`，前端明确续跑保留原 attempt_id。
+`POST /api/orders/{id}/bind-and-pay-protocol` 新增可选 UUID 字段 `attempt_id`、`document_id`，原调用保持兼容。结果附 `telemetry` 摘要；状态查询沿用该尝试。后续已补[状态恢复与金融写操作防重放](</Users/rhywun/Desktop/直卡支付协议/docs/payment-recovery.md>)：后台仅对核实未发出的原步骤返回 `resume_allowed=true`，前端明确续跑保留原 attempt_id。
 
 `POST /api/orders/{id}/checkout-telemetry` 接收 `events`，每批 1～32 条。每条包含允许的事件名、UUID event_id／document_id，可带 attempt_id、revision、observed_at_ms、billing_country，或受限的 browser sample／CSP report。额外字段与未知事件名被校验拒绝。该端点不会创建付款上下文或执行付款。
 

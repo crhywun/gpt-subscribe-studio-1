@@ -21,4 +21,4 @@ API：
 - `GET /api/session-logins/{job_id}/sessions/{entry_id}`：明确选用结果，响应设置 `Cache-Control: no-store`。
 - `POST /api/orders`：传入 `session_login_id` 可复用内存会话与登录代理；地区与该重登结果一致。
 
-网页支持 `login_job` 参数恢复结果视图；多个同名参数合并批次，同一邮箱展示最后一个批次的结果。[批次建单验证脚本](</Users/rhywun/Desktop/直卡协议/tools/probe_relogin_checkout.py>) 只读取现有重登任务并创建结账，使用固定幂等键，不提交卡片或付款。
+网页支持 `login_job` 参数恢复结果视图；多个同名参数合并批次，同一邮箱展示最后一个批次的结果。[批次建单验证脚本](</Users/rhywun/Desktop/直卡支付协议/tools/probe_relogin_checkout.py>) 只读取现有重登任务并创建结账，使用固定幂等键，不提交卡片或付款。
