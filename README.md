@@ -1,6 +1,7 @@
 # 直卡协议 / gpt-subscribe-studio
 
-> Team 默认使用会话建单和协议付款，支持逐单优惠码、单席、月付和年付。付款绑定本单报价、Intent 和新工作区；工作区核验成功后交付。显式 `checkout_flow: "connector"` 保留历史账单连接器。[Team 接口与抓包核对](docs/team-billing.md) · [Plus 核对报告](docs/har-checkout-20261114-half.md)。下文保留历史流程与测量记录。
+> **当前仅支持 Plus。** 协议付款走 `oaics_` custom 结账，绑定本单报价与 Intent，付款成功后由服务端核验订阅再交付。
+> Pro / Pro Lite / Pro Max / Go / Team 均不在支持范围内：相关代码与历史记录保留在仓库中，但不保证可用，需要自行改造并自测。[Plus 核对报告](docs/har-checkout-20261114-half.md)。
 
 ---
 
@@ -26,38 +27,43 @@
 
 ## 现在是什么
 
-一套自托管的订阅开通工具。前端展示订单与付款状态，后端对接各套餐的结账服务。
+一套自托管的订阅开通工具。前端展示订单与付款状态，后端对接 ChatGPT Plus 的结账服务。
 
-Team 和 Plus 页面使用协议付款主入口。Team 新建单先提供登录会话；Go / Pro 家族保留原有后端结账代码，本次变更不代表这些档位已完成前端接入和付款验证。
+**支持范围只有 Plus。** Pro / Pro Lite / Pro Max / Go / Team 的前端入口与验证流程都不在当前范围内；仓库里残留的实现仅作参考，使用前必须自行改造并完整自测。
 
-### 链路（Team）
+### 链路（Plus）
 
 ```
-登录／导入会话 → 输入工作区、地区、席位、周期与可选优惠码 → 创建 Team 结账
-→ 确认报价并提交卡片与账单 → 协议确认原 Intent → 核验本单新工作区 → 交付
+登录／导入会话 → 选择地区 → 创建 Plus 结账（oaics_ custom）
+→ 换美国免税账单地址重算税费 → 协议确认原 Intent → 核验订阅生效 → 交付
 ```
 
 ### 不做什么
 
 - **服务端不启动浏览器**。链路里没有任何 Chrome / Playwright / Puppeteer；
   Stripe 输入框模式用的是你自己浏览器里的 Stripe.js。
-- **独立 passive 求解**：Plus 和 Team 复用 `GSS_LLM_SOLVER_URL` 指定的服务。Intent 返回 `requires_action` 时记录验证状态，并从原单查询。
+- **独立 passive 求解**：Plus 复用 `GSS_LLM_SOLVER_URL` 指定的服务。Intent 返回 `requires_action` 时记录验证状态，并从原单查询。
 - **不落库卡号**。卡号只在单次请求的内存里使用，不写日志、不入库。
 
 ---
 
 ## 支持的档位
 
-领域模型包含六个档位；当前页面提供 Plus 与 Team。下表区分当前主入口和历史后端入口。
+当前只维护一个档位：
 
 | 档位 | 代码 | 挂牌价 | 结账类型 | 会话 id | 支付入口 |
 |---|---|---|---|---|---|
 | Plus | `plus` | $20 / 月 | custom | `oaics_` | `/bind-and-pay-protocol` |
-| Go | `go` | $8 / 月 | custom | 以上游为准 | 历史 `/pay-protocol`，本次未验证 |
-| Pro Lite | `pro_lite` | $100 / 月 | custom | 以上游为准 | 历史 `/pay-protocol`，本次未验证 |
-| Pro | `pro` | $200 / 月 | custom | 以上游为准 | 历史 `/pay-protocol`，本次未验证 |
-| Pro Max | `pro_max` | $500 / 月 | custom | 以上游为准 | 历史 `/pay-protocol`，本次未验证 |
-| Team | `team` | 以本单报价为准 | custom | 抓包与默认协议为 `oaics_` | `/bind-and-pay-protocol`，`/pay-protocol` 兼容转发 |
+
+### 其他档位
+
+**Go / Pro Lite / Pro / Pro Max / Team 不在支持范围内。** 领域模型仍保留这些枚举，代码里也有历史实现，但：
+
+- 前端没有对应入口，也没有经过本轮验证；
+- 结账参数、席位规则、税费与交付判定都按 Plus 校准；
+- 直接复用会出现金额不一致、确认被拒或交付误判。
+
+需要其他档位时，请基于本仓库自行改造：确认该档位的结账类型与会话前缀、补齐对应抓包、调整 `_validate_*` 校验与交付条件，并完成自己的实卡验证。
 
 ### Plus 家族（custom checkout）
 
@@ -125,7 +131,7 @@ Plus 家族的会话 id 有两种形态，两种都支持：
 
 ### 两种提交方式（界面可切换，默认协议）
 
-Plus / Pro 家族的界面上有「协议提交」与「Stripe 输入框」两个选项：
+Plus 界面上有「协议提交」与「Stripe 输入框」两个选项：
 
 | 方式 | 卡号经过 | 取 pm_ 的方式 | 适用 |
 |---|---|---|---|
@@ -337,7 +343,7 @@ pnpm --dir apps/web dev
 | `GSS_USE_FAKE` | 离线 Fake 模式（不发真实请求） |
 | `GSS_ENABLE_PROMO` | 是否开放 promo 计费模式，默认关闭 |
 | `GSS_CHECKOUT_REQUIRE_FRESH_SESSION` | Plus 和 Team 原生建单前的会话检查。`true` 表示仅在刷新成功后向上游提交结账。默认 `false`，刷新失败时沿用原会话。 |
-| `GSS_TEAM_BILLING_URL` | 历史 `checkout_flow: "connector"` 的 [Team 接口](docs/team-billing.md)；原生协议付款不依赖此配置 |
+| `GSS_TEAM_BILLING_URL` | **已不支持**。历史 Team 账单连接器配置，仅作参考 |
 | `GSS_TEAM_BILLING_TOKEN` | 该连接器签发的服务端 Bearer 令牌 |
 | `GSS_CAPTCHA_API_KEY` | 打码服务密钥；纯协议路径不使用，留空即可 |
 | `GSS_PLUS_ENGINE` | `har`（默认，本地 2026-11-14 Plus HAR 契约）/ `legacy`（旧链路） |
@@ -379,13 +385,13 @@ pnpm --dir apps/web dev
 | `POST` | `/api/orders/{id}/saved-card/prepare` | 输入框模式：建 SetupIntent 拿 client_secret |
 | `GET` | `/api/orders/{id}/saved-card` | 查已保存的 `pm_` |
 | `POST` | `/api/orders/{id}/saved-card/refresh-checkout` | 换了 pm_ 后刷新结账会话 |
-| `POST` | `/api/orders/{id}/pay-protocol` | 兼容入口；原生 Team 转入同一 bind-and-pay 引擎 |
+| `POST` | `/api/orders/{id}/pay-protocol` | Plus 协议付款入口 |
 | `GET` | `/api/orders/{id}/pay-protocol` | 协议结果只读查询 |
 | `POST` | `/api/orders/{id}/pay` | 编排管线支付 |
 | `POST` | `/api/orders/{id}/verify` | 查询订阅是否生效 |
 | `GET` | `/api/events/orders/{id}/stream` | SSE 实时状态 |
-| `GET` | `/api/team-billing` | 查看 Team 账单连接器的配置状态 |
-| `GET` | `/api/team-billing/order` | 凭原键找回历史 connector Team 订单 |
+| `GET` | `/api/team-billing` | **已不支持**，历史 Team 连接器状态 |
+| `GET` | `/api/team-billing/order` | **已不支持**，历史 connector 订单找回 |
 | `POST` | `/api/promo/eligibility` | promo 资格查询 |
 | `GET` | `/api/settings/proxies` | 出口网关配置 |
 | `POST` | `/api/settings/proxies/parse` | 解析代理串 |
