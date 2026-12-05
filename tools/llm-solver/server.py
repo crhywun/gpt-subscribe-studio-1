@@ -397,6 +397,30 @@ def capabilities() -> Dict[str, Any]:
             "limitations": list(LIMITATIONS)}
 
 
+
+#: Team 专用画像：真实 Windows 桌面 Chrome，与本机可执行文件同版本。
+TEAM_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+           "(KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36")
+
+
+def team_browser_context_options(identity: Dict[str, Any]) -> Dict[str, Any]:
+    """Separate Team profile: Windows UA, desktop screen, exit-country timezone.
+
+    Plus keeps browser_context_options(); this never leaks into Plus runs.
+    """
+    options = browser_context_options(identity)
+    options["user_agent"] = TEAM_UA
+    width = int(identity.get("screen_w") or 1920)
+    height = int(identity.get("screen_h") or 1080)
+    if width < 1280 or height < 800:
+        width, height = 1920, 1080
+    options["viewport"] = {"width": width, "height": height}
+    options["screen"] = {"width": width, "height": height}
+    options["device_scale_factor"] = float(identity.get("dpr") or 1)
+    if identity.get("timezone"):
+        options["timezone_id"] = identity["timezone"]
+    return options
+
 def browser_context_options(identity: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Keep supplied Session context options, including partial screen/viewport data."""
     identity = identity or {}
@@ -602,7 +626,11 @@ async def solve_passive(sitekey: str, rqdata: str, proxy: str, host: str,
         try:
             selected = {**selected, "version": verify_launched_browser(browser, selected)}
             check_proxy()
-            ctx = await browser.new_context(proxy=launch_proxy, **browser_context_options(identity))
+            team_profile = bool(identity.get("team")) or os.environ.get("GSS_TEAM_BROWSER_PROFILE", "").strip() in {"1", "true"}
+            options = team_browser_context_options(identity) if team_profile else browser_context_options(identity)
+            ctx = await browser.new_context(proxy=launch_proxy, **options)
+            if team_profile:
+                await ctx.add_init_script("Object.defineProperty(navigator,'platform',{get:()=>'Win32'});")
             binding = IdentityBinding(ctx, identity)
             await binding.install()
             page = await ctx.new_page()
