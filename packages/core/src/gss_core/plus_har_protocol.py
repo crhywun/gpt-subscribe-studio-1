@@ -890,6 +890,10 @@ class PlusHarProtocol:
             pass
 
     # ── 3. tax quote ───────────────────────────────────────────────
+    def _time_on_page_ms(self) -> int:
+        """Elapsed dwell reported to Stripe; Team overrides it with a floor."""
+        return max(0, int((time.time() - self.t0) * 1000))
+
     def _taxes(self) -> None:
         b = self.billing
         body = {
@@ -1034,7 +1038,7 @@ class PlusHarProtocol:
         b = self.billing
         # Measured protocol elapsed time only. Do not add a fabricated delay
         # or reset the origin on a quote-only continuation.
-        time_on_page = max(0, int((time.time() - self.t0) * 1000))
+        time_on_page = self._time_on_page_ms()
         # 抓包：真实扣款走 always 且带 linkSignup；应付 0 元走 SetupIntent，
         # 只有 limited 且不带 linkSignup。
         paid = bool(self.amount_minor and self.amount_minor > 0)

@@ -6,6 +6,8 @@ explicit payment call. Status reads never invoke that loader or a confirmation.
 """
 from __future__ import annotations
 
+import os
+import time
 from copy import deepcopy
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -71,6 +73,19 @@ def bind_team_spec(context: dict, spec: dict) -> dict:
 
 class TeamHarProtocol(PlusHarProtocol):
     """One Team purchase; the buyer account never substitutes for its workspace."""
+
+    def _time_on_page_ms(self) -> int:
+        """Team pays like a human tab: wait for a realistic dwell before the token.
+
+        The manual capture submitted at 141 s; a few seconds is a headless tell.
+        The floor is configurable because it lengthens every payment.
+        """
+        floor = float(os.environ.get("GSS_TEAM_MIN_DWELL_SECONDS", "45"))
+        while True:
+            elapsed = time.time() - self.t0
+            if elapsed >= floor:
+                return int(elapsed * 1000)
+            time.sleep(min(1.0, floor - elapsed))
 
     def _app(self, method: str, route: str, **kwargs: Any) -> Any:
         # The Codex browser profile is what makes upstream report a one-seat
