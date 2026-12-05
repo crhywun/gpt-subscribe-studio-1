@@ -612,9 +612,17 @@ async def solve_passive(sitekey: str, rqdata: str, proxy: str, host: str,
 
     selected = prepared["browser"]
     async with bound_proxy(prepared) as (launch_proxy, check_proxy), async_playwright() as p:
+        team_profile = bool((identity or {}).get("team")) or os.environ.get(
+            "GSS_TEAM_BROWSER_PROFILE", "").strip() in {"1", "true"}
+        # Plus keeps the original flags byte-for-byte; only Team gets a desktop window
+        # and a real GPU path (SwiftShader software rendering is a headless tell).
+        launch_args = ["--no-sandbox", "--disable-dev-shm-usage",
+                       "--window-size=1920,1080" if team_profile else "--window-size=1280,900"]
+        if team_profile:
+            launch_args += ["--use-gl=angle", "--use-angle=default", "--ignore-gpu-blocklist"]
         browser = await p.chromium.launch(
             executable_path=selected["executable_path"], headless=False, proxy=launch_proxy,
-            args=["--no-sandbox", "--disable-dev-shm-usage", "--window-size=1280,900"],
+            args=launch_args,
         )
         binding = None
 
