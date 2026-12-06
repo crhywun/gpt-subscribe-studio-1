@@ -39,6 +39,7 @@ class ChatGPTTeamDriver:
         self.checkout_id = ""
         self.publishable_key = ""
         self.workspace_id = ""
+        self.customer_id = ""
         self.existing_account_ids: List[str] = []
         self.page_url = f"{APP_BASE}/"
 
@@ -103,13 +104,18 @@ class ChatGPTTeamDriver:
         amount = self.checkpoint_total()
         if not (self.publishable_key and amount):
             return {"elements": "skipped"}
-        self.client._fetch_elements_session(session_id=self.checkout_id,
+        payload = self.client._fetch_elements_session(session_id=self.checkout_id,
                                             publishable_key=self.publishable_key, amount=amount,
                                             currency=self.currency,
                                             stripe_js_id=(getattr(getattr(self.client, "device", None),
                                                                   "stripe_js_id", "")
                                                           or getattr(self.client, "stripe_js_id", "")))
-        return {"elements": "ok", "elements_amount": amount}
+        customer = ""
+        if isinstance(payload, dict):
+            customer = str(((payload.get("customer") or {}).get("id")) or payload.get("customer") or "")
+        if customer:
+            self.customer_id = customer
+        return {"elements": "ok", "elements_amount": amount, "customer_id": customer}
 
     def checkpoint_total(self) -> int:
         """当前阶段可用的金额：优先用最近一次读到的总额。"""
@@ -167,6 +173,7 @@ def create_team_checkout_via_flow(client: ChatGPTClient, *, country: str, curren
         team_context.update({
             "checkout_id": driver.checkout_id,
             "workspace_id": driver.workspace_id,
+            "customer_id": driver.customer_id,
             "quote": {"amount_minor": minor, "currency": currency,
                       "seat_quantity": target_seats, "price_interval": price_interval},
         })

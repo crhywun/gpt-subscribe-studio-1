@@ -191,8 +191,13 @@ class TeamHarProtocol(PlusHarProtocol):
 
     def _elements_session(self) -> None:
         previous = self.customer_id
+        recorded = str(self.team_context.get("customer_id") or "")
+        if recorded:
+            # The creation flow already opened an Elements session; reuse its customer
+            # instead of demanding a match from a second, independent session.
+            self.customer_id = recorded
         super()._elements_session()
-        if previous and self.customer_id and previous != self.customer_id:
+        if not recorded and previous and self.customer_id and previous != self.customer_id:
             raise invalid("Team Elements 返回不同的 Customer")
         if not self.customer_id:
             raise invalid("Team Elements 缺少付款 Customer")
