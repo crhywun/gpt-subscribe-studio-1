@@ -156,7 +156,14 @@ class ChatGPTTeamDriver:
             return {"elements": "error", "error": type(exc).__name__}
         customer = ""
         if isinstance(payload, dict):
-            customer = str(((payload.get("customer") or {}).get("id")) or payload.get("customer") or "")
+            node = payload.get("customer")
+            if isinstance(node, dict):
+                customer = str(node.get("id") or "")
+                if not customer.startswith("cus_"):
+                    inner = (node.get("customer_session") or {}).get("customer")
+                    customer = str((inner.get("id") if isinstance(inner, dict) else inner) or "")
+            elif isinstance(node, str):
+                customer = node
         if customer:
             self.customer_id = customer
         code = getattr(response, "status_code", 0)
@@ -226,8 +233,10 @@ def create_team_checkout_via_flow(client: ChatGPTClient, *, country: str, curren
     minor = int(checkpoint.get("taxes_total_minor") or checkpoint.get("update_total_minor") or 0)
     if not driver.checkout_id or not minor:
         raise RuntimeError("flow 未产出可付款的结账")
-    logger.info("team_flow_customer customer_id=%s elements=%s",
-                driver.customer_id or "-", checkpoint.get("elements_after_update") or "-")
+    logger.info("team_flow_customer customer_id=%s js=%s elements_http=%s elements_state=%s",
+                driver.customer_id or "-", driver._stripe_js_id()[:12] or "-",
+                checkpoint.get("http") or checkpoint.get("elements_before_update", {}).get("http") or "-",
+                checkpoint.get("elements_before_update", {}).get("elements") or "-")
     if team_context is not None:
         team_context.update({
             "checkout_id": driver.checkout_id,
