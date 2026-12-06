@@ -1149,6 +1149,17 @@ class ChatGPTClient:
             if self.account_id not in existing:
                 raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Team 购买账号缺少建单前证据")
             team_context = {"account_id": self.account_id, "existing_account_ids": existing, "terms": terms}
+            from gss_core.team_driver import create_team_checkout_via_flow, team_flow_enabled
+            if team_flow_enabled():
+                # Capture-ordered path: create(5) → email → elements → update(seats) → elements → taxes.
+                created = create_team_checkout_via_flow(
+                    self, country=country, currency=currency, workspace_name=terms["workspace_name"],
+                    price_interval=terms["price_interval"],
+                    billing=dict(billing) if billing else address_for(country),
+                    target_seats=int(terms["seat_quantity"]))
+                created.team_context = team_context
+                created.confirm_return_url = created.confirm_return_url or ""
+                return created
         path = "/backend-api/payments/checkout"
         def submit_checkout() -> Any:
             try:

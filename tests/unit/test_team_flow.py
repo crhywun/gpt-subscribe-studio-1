@@ -144,3 +144,14 @@ def test_flow_entry_returns_a_payable_checkout():
     assert created.checkout_session_id == "oaics_x"
     assert str(created.amount) == "920.00"
     assert created.checkout_url.endswith("/oaics_x")
+
+
+def test_flow_switch_defaults_off(monkeypatch):
+    from gss_core.team_driver import team_flow_enabled
+
+    monkeypatch.delenv("GSS_TEAM_FLOW", raising=False)
+    assert team_flow_enabled() is False
+    monkeypatch.setenv("GSS_TEAM_FLOW", "flow")
+    assert team_flow_enabled() is True
+    monkeypatch.setenv("GSS_TEAM_FLOW", "off")
+    assert team_flow_enabled() is False

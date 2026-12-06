@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import os
 from typing import Any, Dict, Optional
 
 from decimal import Decimal
@@ -13,6 +14,13 @@ from gss_core.chatgpt import (APP_BASE, TEAM_SESSION_HEADERS, ChatGPTClient, Che
                              _checkout_body, _json, _taxes_body)
 
 PROCESSOR = "openai_llc"
+
+#: 灰度开关：GSS_TEAM_FLOW=flow 时 Team 建单走状态机，默认仍走旧路径。
+FLOW_ENV = "GSS_TEAM_FLOW"
+
+
+def team_flow_enabled() -> bool:
+    return os.environ.get(FLOW_ENV, "").strip().lower() in {"flow", "1", "true"}
 
 
 class ChatGPTTeamDriver:
