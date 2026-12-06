@@ -2,8 +2,8 @@ from gss_core.team_flow import PHASES, TeamFlow, TeamFlowError, build_handlers
 
 
 def test_phase_order_matches_the_capture():
-    assert PHASES[:5] == ["create", "elements_before_update", "read",
-                          "update_email", "update_seats"]
+    assert PHASES[:5] == ["create", "read", "update_email",
+                          "elements_before_update", "update_seats"]
     assert PHASES[-1] == "ready"
 
 
@@ -72,7 +72,7 @@ def test_handlers_reproduce_the_capture_order():
     flow = TeamFlow(handlers=build_handlers(driver))
     flow.run()
     assert driver.calls == [
-        ("create", 5), ("elements",), ("read",), ("update_email",),
+        ("create", 5), ("read",), ("update_email",), ("elements",),
         ("update_seats", 1), ("elements",), ("consumers",), ("taxes",), ("update_tax_id",),
     ]
     assert flow.checkpoint["checkout_id"] == "oaics_x"

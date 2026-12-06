@@ -32,13 +32,15 @@ class ChatGPTTeamDriver:
 
     def __init__(self, client: ChatGPTClient, *, country: str, currency: str,
                  workspace_name: str, price_interval: str = "month",
-                 billing: Optional[Dict[str, str]] = None) -> None:
+                 billing: Optional[Dict[str, str]] = None,
+                 promo_code: str = "") -> None:
         self.client = client
         self.country = country
         self.currency = currency
         self.workspace_name = workspace_name
         self.price_interval = price_interval
         self.billing = billing or {}
+        self.promo_code = promo_code
         self.checkout_id = ""
         self.publishable_key = ""
         self.workspace_id = ""
@@ -69,11 +71,17 @@ class ChatGPTTeamDriver:
 
     # ── phases ─────────────────────────────────────────────────────────────
     def create(self, seats: int) -> Dict[str, Any]:
+        import hashlib
         import time as _t
         self._t0 = _t.time()
+        token = str(getattr(self.client, "access_token", "") or "")
+        logger.info("flow_session token=%s cookies=%d",
+                    hashlib.sha256(token.encode()).hexdigest()[:8],
+                    len(getattr(getattr(self.client, "http", None), "cookies", {}) or {}))
         body = _checkout_body(plan="team", country=self.country, currency=self.currency,
                               workspace_name=self.workspace_name, seat_quantity=seats,
-                              price_interval=self.price_interval, provisional_seats=seats)
+                              price_interval=self.price_interval, provisional_seats=seats,
+                              promo_code=self.promo_code)
         payload = self._post("/backend-api/payments/checkout", body)
         self.checkout_id = str(payload.get("checkout_session_id") or "")
         self.publishable_key = str(payload.get("publishable_key") or "")
@@ -260,12 +268,19 @@ def create_team_checkout_via_flow(client: ChatGPTClient, *, country: str, curren
                                  workspace_name: str, price_interval: str = "month",
                                  billing: Optional[Dict[str, str]] = None,
                                  target_seats: int = 1,
-                                 team_context: Optional[Dict[str, Any]] = None) -> CheckoutSession:
+                                 team_context: Optional[Dict[str, Any]] = None,
+                                 promo_code: str = "") -> CheckoutSession:
     """Run the capture-ordered flow and return the same shape as create_checkout."""
     try:
         client.apply_region_defaults(country)
     except Exception:  # noqa: BLE001
         pass
+    # Plus refreshes the session before creating the checkout; Team must do the
+    # same or the Stripe customer session is minted against a stale session.
+    try:
+        client.refresh_session()
+    except Exception:  # noqa: BLE001
+        logger.info("team_refresh_before_create_failed")
     # The Stripe session may have been created before the order proxy was set;
     # rebuild it so Elements is called from the same exit as the checkout.
     for attr in ("_http", "_stripe_http"):
@@ -275,7 +290,7 @@ def create_team_checkout_via_flow(client: ChatGPTClient, *, country: str, curren
             pass
     driver = ChatGPTTeamDriver(client, country=country, currency=currency,
                                workspace_name=workspace_name, price_interval=price_interval,
-                               billing=billing)
+                               billing=billing, promo_code=promo_code)
     if team_context is not None:
         driver.existing_account_ids = list(team_context.get("existing_account_ids") or [])
     flow = TeamFlow(handlers=build_handlers(driver, initial_seats=5, target_seats=target_seats))
