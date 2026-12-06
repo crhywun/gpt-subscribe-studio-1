@@ -17,9 +17,11 @@ from typing import Any, Callable, Dict, List, Optional
 #: 与抓包一致的阶段顺序；`elements_after_update` 之前的所有阶段都必须先完成。
 PHASES: List[str] = [
     "create",
+    # Elements must follow the checkout immediately: the customer session expires
+    # in seconds, and the order pipeline can otherwise spend 30s before it runs.
+    "elements_before_update",
     "read",
     "update_email",
-    "elements_before_update",
     "update_seats",
     "elements_after_update",
     "consumers",

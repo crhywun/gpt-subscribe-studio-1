@@ -130,7 +130,10 @@ class ChatGPTTeamDriver:
 
     def elements(self) -> Dict[str, Any]:
         amount = int(getattr(self, "elements_amount", 0) or 0) or self.checkpoint_total()
-        if not (self.publishable_key and amount):
+        # Never poke Elements without a real amount: Stripe answers "session expired"
+        # for a quote it cannot match, which hides the real cause.
+        if not (self.publishable_key and amount > 0):
+            logger.info("elements_skipped amount=%s", amount)
             return {"elements": "skipped"}
         # Capture params: no checkout_session_id, plus betas / timezone / customer secret.
         params = {
