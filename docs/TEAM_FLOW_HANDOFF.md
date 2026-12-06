@@ -1,0 +1,68 @@
+# Team 独立系统：状态与交接（2026-12-06）
+
+## 目标
+
+让 Team 付款走一套与 Plus 解耦、按抓包时序推进的独立实现，不再复用 Plus 的同步建单流程。
+
+## 组成
+
+| 模块 | 作用 |
+|---|---|
+| `packages/core/src/gss_core/team_flow.py` | 阶段定义（`PHASES`）、可续跑状态机 `TeamFlow`、驱动接口 `TeamDriver`、编排 `build_handlers` |
+| `packages/core/src/gss_core/team_driver.py` | 真实驱动 `ChatGPTTeamDriver`（8 个阶段映射到客户端调用）、入口 `create_team_checkout_via_flow` |
+| `chatgpt.py` Team 分支 | `GSS_TEAM_FLOW=flow` 时调用入口，默认走旧路径 |
+| `tests/unit/test_team_flow.py` | 顺序、续跑、回退、驱动映射、开关默认值（7 项） |
+
+阶段顺序（与抓包一致）：
+
+```
+create(5 席) → read → update_email → elements(5 席)
+→ update_seats(1) → elements(1 席) → consumers → taxes → update_tax_id
+```
+
+## 已验证可用（服务器实测）
+
+| 环节 | 证据 |
+|---|---|
+| 状态机与驱动单测 | 7 passed |
+| 状态机建单 | 多次 201，金额 1150.00 EGP |
+| `business_minimum_seats` | 1（Codex 画像生效） |
+| `workspace_id` 解析 | `c28acd06-…`（需真实 `existing_account_ids`） |
+| 税费 / 税号 | `taxes=115000`、`update_tax_id ok` |
+| Elements 请求参数 | 16 键，与抓包 14 键完全对应 |
+
+## 未解决：付款侧 Elements 无 customer
+
+现象：
+
+- 建单链路（驱动 `elements()`）在**探测进程**里能拿到 `customer=cus_…`；
+- 同一请求在 **API 进程**里返回 200，但响应无 `customer` 节点；
+- 付款因此报 `Stripe Elements 付款 Customer 缺失或与原结账不匹配`。
+
+已排除：参数集、`stripe_js_id`（有值）、`customer_session_client_secret`（`secret=True`）、`apply_region_defaults`、请求头身份。
+
+## 下一步（按顺序）
+
+1. 在 API 进程内打印 `client.stripe_http` 的 cookie 集合与 `impersonate` 目标，与探测进程对比；
+2. 若 cookie 不同，检查建单流程是否为该会话注入了订单级 cookie；
+3. 修好后开启开关（见下）跑一次完整建单 + 付款。
+
+## 开关与回退
+
+```bash
+# 开启
+printf "[Service]\nEnvironment=GSS_TEAM_FLOW=flow\n" > /etc/systemd/system/gss-api.service.d/30-team-flow.conf
+systemctl daemon-reload && systemctl restart gss-api
+
+# 关闭（当前状态）
+rm -f /etc/systemd/system/gss-api.service.d/30-team-flow.conf
+systemctl daemon-reload && systemctl restart gss-api
+```
+
+默认关闭；关闭时 Team 与 Plus 均走既有可用路径。
+
+## 注意
+
+- `_fetch_elements_session` 是 Plus 与 Team 共用的，任何改动必须保持 Plus 行为不变（第 30 轮曾因此回滚一次）；
+- 付款侧 customer 复用逻辑在 `plus_har_protocol.py:834` 附近，`team_customer_pinned` 标记由 `TeamHarProtocol._elements_session` 置位；
+- `team_context` 的传递链：`adapter.py:189` → `orders.py:495` → `protocol_cards.py:157`。
