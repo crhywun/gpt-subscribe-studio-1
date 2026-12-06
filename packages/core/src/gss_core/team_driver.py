@@ -166,6 +166,9 @@ class ChatGPTTeamDriver:
                 customer = node
         if customer:
             self.customer_id = customer
+        elif isinstance(payload, dict):
+            logger.info("team_flow_elements_keys %s customer_node=%s",
+                        sorted(payload)[:10], type(payload.get("customer")).__name__)
         code = getattr(response, "status_code", 0)
         body = str(getattr(response, "text", "") or "")[:300]
         return {"elements": "ok" if customer else "no_customer", "elements_amount": amount,
