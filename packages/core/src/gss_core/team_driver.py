@@ -41,6 +41,7 @@ class ChatGPTTeamDriver:
         self.workspace_id = ""
         self.customer_id = ""
         self.return_url = ""
+        self.workspace_error = ""
         self.existing_account_ids: List[str] = []
         self.page_url = f"{APP_BASE}/"
 
@@ -140,8 +141,8 @@ class ChatGPTTeamDriver:
                     ret, checkout_id=self.checkout_id, processor=PROCESSOR,
                     account_id=str(getattr(self.client, "account_id", "") or ""),
                     existing_account_ids=list(self.existing_account_ids))
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                self.workspace_error = f"{type(exc).__name__}: {exc}"[:200]
         return {"update_total_minor": updated, "seats": seats}
 
     def consumers(self) -> None:
