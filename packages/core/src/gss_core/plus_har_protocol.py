@@ -1245,6 +1245,9 @@ class PlusHarProtocol:
         form = {
             "return_url": self._return_url(),
             "confirmation_token": self.ctoken,
+            # Ask Stripe to return the charge so a decline carries its outcome
+            # (Radar block vs issuer) in the same response.
+            "expand[]": "latest_charge",
             "key": self.publishable_key,
             "_stripe_version": STRIPE_API_VERSION,
             "client_attribution_metadata[client_session_id]": self.device.stripe_js_id,
@@ -1305,6 +1308,27 @@ class PlusHarProtocol:
         except Exception:  # noqa: BLE001
             return False
 
+    def _decline_outcome(self, secret: str) -> Dict[str, Any]:
+        """Ask Stripe which layer declined: Radar block or the issuer.
+
+        Only the four classification fields are kept; the client secret is never
+        written to disk.
+        """
+        if not secret or "_secret_" not in secret:
+            return {}
+        intent_id = secret.split("_secret_", 1)[0]
+        try:
+            response = self._stripe_session().get(
+                f"{STRIPE_BASE}/v1/payment_intents/{intent_id}",
+                params={"client_secret": secret, "expand[]": "latest_charge",
+                        "key": self.publishable_key}, timeout=self.timeout)
+            payload = _json(response)
+            charge = payload.get("latest_charge") if isinstance(payload.get("latest_charge"), dict) else {}
+            outcome = charge.get("outcome") if isinstance(charge.get("outcome"), dict) else {}
+            return {k: outcome.get(k) for k in ("type", "network_status", "reason", "risk_level") if outcome.get(k)}
+        except Exception:  # noqa: BLE001
+            return {}
+
     def _settle(self) -> PaymentOutcome:
         out = PaymentOutcome()
         out.raw = self.raw
@@ -1341,6 +1365,10 @@ class PlusHarProtocol:
             charge = str(error.get("charge") or last_error.get("charge") or "")
             if charge:
                 out.charge_id = charge
+            outcome = self._decline_outcome(str(pi_obj.get("client_secret") or getattr(self, "intent_secret", "") or ""))
+            if outcome:
+                self.raw["decline_outcome"] = outcome
+                out.raw = self.raw
             pm_obj = error.get("payment_method") or last_error.get("payment_method")
             pm_id = str(pm_obj.get("id") or "") if isinstance(pm_obj, dict) else str(pm_obj or "")
             if pm_id.startswith("pm_"):

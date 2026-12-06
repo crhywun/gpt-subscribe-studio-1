@@ -1141,7 +1141,8 @@ class ChatGPTClient:
             workspace_name=workspace_name,
             seat_quantity=seat_quantity,
             price_interval=price_interval,
-            provisional_seats=max(2, min(5, int(seat_quantity))) if str(plan) == "team" else 0,
+            provisional_seats=(5 if int(seat_quantity) == 1 else max(2, min(5, int(seat_quantity))))
+            if str(plan) == "team" else 0,
         )
         if terms is not None:
             existing = team_account_ids(self.team_accounts_payload())

@@ -205,7 +205,16 @@ class TeamHarProtocol(PlusHarProtocol):
             return payload
         expected_type = "payment_intent" if self.amount_minor else "setup_intent"
         expected_prefix = "pi_" if self.amount_minor else "seti_"
-        if (not payload.get("confirm_return_url") or payload.get("type") != expected_type or not self.intent_id.startswith(expected_prefix)
+        # The confirm response is authoritative. Regional checkouts may carry no
+        # page-level intent, so adopt the one the merchant just returned instead
+        # of discarding a successful confirmation.
+        secret = str(payload.get("client_secret") or "")
+        if "_secret_" in secret:
+            adopted = secret.split("_secret_", 1)[0]
+            if not self.intent_secret.startswith(adopted + "_secret_"):
+                self.intent_id, self.intent_secret = adopted, secret
+        if (not payload.get("confirm_return_url") or payload.get("type") != expected_type
+                or not self.intent_id.startswith(expected_prefix)
                 or not self.intent_secret.startswith(self.intent_id + "_secret_")):
             raise invalid("Team 商户确认未返回匹配的 Intent")
         workspace = workspace_from_return(self.confirm_return_url, checkout_id=self.checkout_id,

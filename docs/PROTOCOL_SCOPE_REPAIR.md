@@ -229,6 +229,25 @@ Team 链路（建单 → 报价闸门 → CToken → 商户确认 → Intent）�
 
 两卡同一结果，说明不是单卡问题。地址由同一规则生成（用户确认抓包地址同样是生成值），也不是变量。当前唯一未受控的差异是金额：成功抓包 920.00 EGP，本次 2300.00 EGP。
 
+
+## Team 拒付层级：银行流水对账（2026-12-06）
+
+迭代 8 轮后，用发卡行流水做了最终对账：
+
+| 产品 | 我方运行（UTC） | 金额 | Stripe 返回 | 银行流水 |
+|---|---|---|---|---|
+| Plus（账号 09 + 卡 7337） | 08:00:31 | 877.18 EGP | `card_velocity_exceeded` | **有记录**：16.45 USD / 877.18 EGP，OPENAI* CHATGPT SUBSCR，MCC 5734，16:05:25 本地 |
+| Team（同账号同卡，多轮） | 07:15–07:57 | 1150 / 1311 EGP、3850 JPY | `generic_decline` | **无任何记录** |
+
+结论：
+
+1. Plus 链路确实到达发卡行——`card_velocity_exceeded` 与银行流水一一对应；
+2. Team 全部停在 Stripe 授权之前，商户确认虽然返回 `success`，但授权请求从未出网；
+3. 因此 Team 的 `generic_decline` 是 Radar 前置拦截，不是发卡行拒绝，也与金额、卡、账号、币种、账单地址、席位流程无关；
+4. Stripe 不提供可读的拒付层级：confirm 上的 `expand[]=latest_charge` 被忽略（`charge` 仍为字符串），事后用 `client_secret` 反查因 secret 轮换返回 `payment_intent_invalid_parameter`。
+
+要继续推进 Team，只能从 Radar 侧信号入手（真实浏览器交互、账号历史、活动资格），协议字段无法覆盖。
+
 ## 尚未证明的目标
 
 这些修复解决的是原链路中的诊断可靠性、敏感记录和误标成功问题，不是 `generic_decline` 的已证实根因。
