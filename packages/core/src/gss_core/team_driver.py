@@ -156,10 +156,10 @@ class ChatGPTTeamDriver:
         try:
             from urllib.parse import urlencode
             url = f"{STRIPE_BASE}/v1/elements/sessions?" + urlencode(params)
-            logger.info("team_flow_proxy client_proxy=%s http_proxy=%s stripe_proxy=%s",
+            inner = getattr(self.client.stripe_http, "_client", None)
+            logger.info("team_flow_proxy client=%s stripe_proxies=%s",
                         bool(getattr(self.client, "proxy", None)),
-                        bool(getattr(getattr(self.client, "http", None), "proxy", None)),
-                        bool(getattr(getattr(self.client, "stripe_http", None), "proxy", None)))
+                        bool(getattr(inner, "proxies", None)))
             try:
                 sess = self.client.stripe_http
                 cookies = getattr(sess, "cookies", None)
@@ -256,10 +256,11 @@ def create_team_checkout_via_flow(client: ChatGPTClient, *, country: str, curren
         pass
     # The Stripe session may have been created before the order proxy was set;
     # rebuild it so Elements is called from the same exit as the checkout.
-    try:
-        client._stripe_http = None
-    except Exception:  # noqa: BLE001
-        pass
+    for attr in ("_http", "_stripe_http"):
+        try:
+            setattr(client, attr, None)
+        except Exception:  # noqa: BLE001
+            pass
     driver = ChatGPTTeamDriver(client, country=country, currency=currency,
                                workspace_name=workspace_name, price_interval=price_interval,
                                billing=billing)
