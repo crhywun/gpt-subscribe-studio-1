@@ -1461,6 +1461,18 @@ class ChatGPTClient:
         amount, found = quote_from_payload(session or payload, currency)
         return amount, found or currency
 
+    def _update_checkout_email(self, session_id: str, email: str, page_url: str = "") -> None:
+        """Capture #1 sends the checkout email before Elements; skipping it is a tell."""
+        if not email:
+            return
+        route = "/backend-api/payments/checkout/update_email"
+        try:
+            self.http.post(APP_BASE + route, json={"checkout_session_id": session_id, "email": email},
+                           headers={**self._route_headers(route, page_url=page_url or f"{APP_BASE}/"),
+                                    **TEAM_SESSION_HEADERS}, timeout=self.timeout)
+        except Exception:  # noqa: BLE001
+            logger.info("checkout_update_email_failed")
+
     def _update_team_checkout(
         self,
         checkout_session_id: str,
