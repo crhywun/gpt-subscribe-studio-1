@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+import uuid
 from typing import Any, Dict, List, Optional
 
 from decimal import Decimal
@@ -110,6 +111,16 @@ class ChatGPTTeamDriver:
         if email:
             self.client._update_checkout_email(self.checkout_id, email, self.page_url)
 
+    def _stripe_js_id(self) -> str:
+        """Stripe rejects an empty stripe_js_id; resolve it from every known source."""
+        for source in (getattr(getattr(self.client, "device", None), "stripe_js_id", ""),
+                       getattr(self.client, "stripe_js_id", ""),
+                       (getattr(self.client, "_resolved_identity", {}) or {}).get("stripe_js_id", ""),
+                       (getattr(self.client, "fingerprint", {}) or {}).get("stripe_js_id", "")):
+            if source:
+                return str(source)
+        return str(uuid.uuid4())
+
     def elements(self) -> Dict[str, Any]:
         amount = self.checkpoint_total()
         if not (self.publishable_key and amount):
@@ -128,8 +139,7 @@ class ChatGPTTeamDriver:
             "elements_init_source": "stripe.elements",
             "referrer_host": "chatgpt.com",
             "locale": str((getattr(self.client, "language", "") or "en-US").split("-")[0] or "en"),
-            "stripe_js_id": (getattr(getattr(self.client, "device", None), "stripe_js_id", "")
-                             or getattr(self.client, "stripe_js_id", "")),
+            "stripe_js_id": self._stripe_js_id(),
             "key": self.publishable_key,
             "_stripe_version": "2025-03-31.basil",
         }
@@ -147,8 +157,10 @@ class ChatGPTTeamDriver:
             customer = str(((payload.get("customer") or {}).get("id")) or payload.get("customer") or "")
         if customer:
             self.customer_id = customer
+        code = getattr(response, "status_code", 0)
+        body = str(getattr(response, "text", "") or "")[:300]
         return {"elements": "ok" if customer else "no_customer", "elements_amount": amount,
-                "customer_id": customer, "http": getattr(response, "status_code", 0)}
+                "customer_id": customer, "http": code, "body": body if code >= 400 else ""}
 
     def checkpoint_total(self) -> int:
         """当前阶段可用的金额：优先用最近一次读到的总额。"""
