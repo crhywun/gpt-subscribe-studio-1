@@ -818,6 +818,13 @@ class PlusHarProtocol:
                 payload = response.json() or {}
             except Exception:  # noqa: BLE001
                 payload = {}
+        try:
+            _params = self._elements_params()
+            logger.info("pay_elements_req keys=%s status=%s customer=%s err=%s",
+                        sorted(_params), int(getattr(response, "status_code", 0) or 0),
+                        bool(payload.get("customer")), str(payload.get("customer_error"))[:80])
+        except Exception:  # noqa: BLE001
+            pass
         self.raw.setdefault("elements", []).append(payload)
         if int(getattr(response, "status_code", 0) or 0) >= 400 or not isinstance(payload, dict):
             raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Stripe Elements 读取失败")
