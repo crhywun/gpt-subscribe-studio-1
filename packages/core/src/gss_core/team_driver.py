@@ -40,6 +40,7 @@ class ChatGPTTeamDriver:
         self.publishable_key = ""
         self.workspace_id = ""
         self.customer_id = ""
+        self.return_url = ""
         self.existing_account_ids: List[str] = []
         self.page_url = f"{APP_BASE}/"
 
@@ -70,6 +71,7 @@ class ChatGPTTeamDriver:
         self.publishable_key = str(payload.get("publishable_key") or "")
         if not self.checkout_id:
             raise RuntimeError("create 未返回 checkout_session_id")
+        self.return_url = str(payload.get("confirm_return_url") or "")
         create_total = self._total_minor(payload)
         if create_total:
             self._last_total = create_total
@@ -82,7 +84,7 @@ class ChatGPTTeamDriver:
                                         headers=self._headers(route), timeout=self.client.timeout)
         payload = _json(response)
         self.page_url = f"{APP_BASE}/checkout/{PROCESSOR}/{self.checkout_id}"
-        return_url = str(payload.get("confirm_return_url") or "")
+        return_url = str(payload.get("confirm_return_url") or self.return_url or "")
         if return_url:
             try:
                 self.workspace_id = workspace_from_return(
@@ -130,6 +132,16 @@ class ChatGPTTeamDriver:
         updated = self._total_minor(session or payload)
         if updated:
             self._last_total = updated
+        ret = str((session or {}).get("confirm_return_url") or payload.get("confirm_return_url") or self.return_url or "")
+        if ret and not self.workspace_id:
+            self.return_url = ret
+            try:
+                self.workspace_id = workspace_from_return(
+                    ret, checkout_id=self.checkout_id, processor=PROCESSOR,
+                    account_id=str(getattr(self.client, "account_id", "") or ""),
+                    existing_account_ids=list(self.existing_account_ids))
+            except Exception:  # noqa: BLE001
+                pass
         return {"update_total_minor": updated, "seats": seats}
 
     def consumers(self) -> None:
