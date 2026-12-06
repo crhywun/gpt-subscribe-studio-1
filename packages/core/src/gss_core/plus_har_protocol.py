@@ -128,6 +128,7 @@ class PlusHarProtocol:
         plan: str = "plus",
         account_id: str = "",
         device_key: str = "",
+        fingerprint_country: str = "",
         checkout_id: str = "",
         processor: str = "",
         confirm_return_url: str = "",
@@ -167,8 +168,11 @@ class PlusHarProtocol:
             identity_client = ChatGPTClient.from_raw_session(self.session, proxy=self.proxy)
         # Use the recorded session device even on the direct protocol entry point.
         key = str(device_key or getattr(identity_client, "device_id", "") or account_id or "")
+        # The device must be derived from the country the order was created in, not
+        # from the billing country chosen later, or the fingerprint forks in two.
+        self.fingerprint_country = str(fingerprint_country or self.country).upper()
         if device is None and key:
-            device = device_for_account(key, self.country)
+            device = device_for_account(key, self.fingerprint_country)
         self.device = device or DeviceProfile.random(country=self.country)
         if isinstance(profile, dict) and profile.get("os_key"):
             # Only a full har_device dict restores an identity; the legacy
