@@ -1156,7 +1156,7 @@ class ChatGPTClient:
                     self, country=country, currency=currency, workspace_name=terms["workspace_name"],
                     price_interval=terms["price_interval"],
                     billing=dict(billing) if billing else address_for(country),
-                    target_seats=int(terms["seat_quantity"]))
+                    target_seats=int(terms["seat_quantity"]), team_context=team_context)
                 created.team_context = team_context
                 created.confirm_return_url = created.confirm_return_url or ""
                 return created

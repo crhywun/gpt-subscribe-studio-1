@@ -5,10 +5,11 @@
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from decimal import Decimal
 
+from gss_core.team_checkout import workspace_from_return
 from gss_core.team_flow import TeamFlow, build_handlers
 from gss_core.chatgpt import (APP_BASE, TEAM_SESSION_HEADERS, ChatGPTClient, CheckoutSession,
                              _checkout_body, _json, _taxes_body)
@@ -37,6 +38,8 @@ class ChatGPTTeamDriver:
         self.billing = billing or {}
         self.checkout_id = ""
         self.publishable_key = ""
+        self.workspace_id = ""
+        self.existing_account_ids: List[str] = []
         self.page_url = f"{APP_BASE}/"
 
     # ── helpers ────────────────────────────────────────────────────────────
@@ -78,8 +81,18 @@ class ChatGPTTeamDriver:
                                         headers=self._headers(route), timeout=self.client.timeout)
         payload = _json(response)
         self.page_url = f"{APP_BASE}/checkout/{PROCESSOR}/{self.checkout_id}"
+        return_url = str(payload.get("confirm_return_url") or "")
+        if return_url:
+            try:
+                self.workspace_id = workspace_from_return(
+                    return_url, checkout_id=self.checkout_id, processor=PROCESSOR,
+                    account_id=str(getattr(self.client, "account_id", "") or ""),
+                    existing_account_ids=list(self.existing_account_ids))
+            except Exception:  # noqa: BLE001
+                self.workspace_id = ""
         return {"read_total_minor": self._total_minor(payload),
-                "business_minimum_seats": payload.get("business_minimum_seats")}
+                "business_minimum_seats": payload.get("business_minimum_seats"),
+                "workspace_id": self.workspace_id}
 
     def update_email(self) -> None:
         email = str(getattr(self.client, "email", "") or "")
@@ -137,16 +150,26 @@ class ChatGPTTeamDriver:
 def create_team_checkout_via_flow(client: ChatGPTClient, *, country: str, currency: str,
                                  workspace_name: str, price_interval: str = "month",
                                  billing: Optional[Dict[str, str]] = None,
-                                 target_seats: int = 1) -> CheckoutSession:
+                                 target_seats: int = 1,
+                                 team_context: Optional[Dict[str, Any]] = None) -> CheckoutSession:
     """Run the capture-ordered flow and return the same shape as create_checkout."""
     driver = ChatGPTTeamDriver(client, country=country, currency=currency,
                                workspace_name=workspace_name, price_interval=price_interval,
                                billing=billing)
+    if team_context is not None:
+        driver.existing_account_ids = list(team_context.get("existing_account_ids") or [])
     flow = TeamFlow(handlers=build_handlers(driver, initial_seats=5, target_seats=target_seats))
     checkpoint = flow.run(until="taxes")
     minor = int(checkpoint.get("taxes_total_minor") or checkpoint.get("update_total_minor") or 0)
     if not driver.checkout_id or not minor:
         raise RuntimeError("flow 未产出可付款的结账")
+    if team_context is not None:
+        team_context.update({
+            "checkout_id": driver.checkout_id,
+            "workspace_id": driver.workspace_id,
+            "quote": {"amount_minor": minor, "currency": currency,
+                      "seat_quantity": target_seats, "price_interval": price_interval},
+        })
     return CheckoutSession(
         checkout_session_id=driver.checkout_id,
         publishable_key=driver.publishable_key,
