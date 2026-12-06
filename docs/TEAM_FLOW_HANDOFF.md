@@ -103,3 +103,39 @@ customer_error = {'error_message': 'The session has expired. Please go back and 
 1. 两次调用是否使用了**同一份 checkout**（API 的订单 session 与探测的 raw session 是否同一账号）；
 2. `checkout_session_id` 在两次调用间是否被替换；
 3. 是否存在并发（订单流程内两次建单）导致 checkout 被覆盖。
+
+## 2026-12-06 突破：促销码是 Elements 的必要条件
+
+### 结论
+
+`session has expired` 并非真的过期。**建单请求缺少 `promo_code` 时，Stripe 会拒绝为该结账建立有效的 customer session**，并用 expired 表述。透传促销码后：
+
+```
+create_elements  status=200  customer=True   （此前恒为 False + expired）
+```
+
+已排查并排除的：session 身份（token 指纹一致）、耗时（3.4s/7.8s/10.8s 均失败）、顺序（恢复抓包顺序仍失败）、代理、参数集、locale/时区、金额。
+
+### 修复
+
+`ChatGPTTeamDriver` 新增 `promo_code` 参数，`_checkout_body` 透传；`create_team_checkout_via_flow` 与 `chatgpt.py` 的 Team 分支同步传递 `terms["promo_code"]`。
+
+### 当前链路状态
+
+| 阶段 | 状态 |
+|---|---|
+| 建单（5 席 → update 1 席） | ✅ |
+| Elements 会话 | ✅ customer=True（需促销码） |
+| CToken | ✅ 200 |
+| 商户确认 | ✅ success |
+| Stripe Intent | ✅ 已到达，返回 `generic_decline` |
+| 发卡行 | ❌ 银行无记录（`generic_decline` 为授权前判定） |
+
+### 与 Plus 的对照
+
+| 产品 | 协议终点 | 银行 |
+|---|---|---|
+| Plus（同卡 7337） | `card_velocity_exceeded` | ✅ 有 877.18 EGP 记账 |
+| Team（同卡，带促销） | `generic_decline` | ❌ 无记录 |
+
+Team 的协议链路已与抓包一致，剩余差异不在请求内容，而在 Stripe Radar 对 Team 订阅的风险判定。
