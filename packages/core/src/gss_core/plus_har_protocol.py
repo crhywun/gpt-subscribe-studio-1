@@ -800,6 +800,14 @@ class PlusHarProtocol:
         return params
 
     def _elements_session(self) -> None:
+        try:
+            inner = getattr(getattr(self.client, "stripe_http", None), "_client", None)
+            logger.info("pay_elements_client proxy=%s stripe_proxies=%s js=%s",
+                        bool(getattr(self.client, "proxy", None)),
+                        bool(getattr(inner, "proxies", None)),
+                        str(getattr(self.client, "stripe_js_id", "") or getattr(self, "_elements_customer_secret", ""))[:8])
+        except Exception:  # noqa: BLE001
+            pass
         logger.info("plus_har_elements amount=%s %s", self.amount_minor, self.currency)
         response = self._stripe_session().get(f"{STRIPE_BASE}/v1/elements/sessions",
                                               params=self._elements_params(),

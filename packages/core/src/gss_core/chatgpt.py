@@ -1909,7 +1909,7 @@ class ChatGPTClient:
             publishable_key=pk,
             amount=minor,
             currency=currency or str(init_payload.get("currency") or ""),
-            stripe_js_id=stripe_js_id,
+            stripe_js_id=stripe_js_id or uuid.uuid4().hex,
         )
         elements_session_id = str(
             elements.get("session_id") or init_payload.get("elements_session_id") or ""
