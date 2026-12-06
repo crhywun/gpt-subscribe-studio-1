@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import asyncio
 import httpx
 import hashlib
@@ -370,7 +372,7 @@ async def _create_session_order(payload: OrderCreateRequest, idempotency_key: st
         raise _error(status.HTTP_401_UNAUTHORIZED, ErrorCode.INVALID_SESSION, "JSON 中没有 accessToken")
 
     seats = terms.seat_quantity if terms is not None else 5
-    if terms is not None and seats != 1:
+    if terms is not None and seats != 1 and os.environ.get("GSS_TEAM_ALLOW_MULTI_SEAT", "").strip() not in {"1", "true"}:
         raise _error(status.HTTP_400_BAD_REQUEST, ErrorCode.TEAM_SINGLE_SEAT_ONLY,
                      "Team 付款只允许单席位，请按 1 席位下单")
     workspace = terms.workspace_name if terms is not None else str(payload.workspace_name or "").strip()
@@ -791,7 +793,8 @@ async def pay_order_protocol(order_id: str, payload: ProtocolPayRequest, backgro
     if shared_protocol:
         if store.view(order_id).checkout_flow != "protocol":
             raise HTTPException(409, "请查询此 Team 账单连接器订单")
-        if order.plan is Plan.TEAM and (store.view(order_id).seat_quantity or 0) != 1:
+        if (order.plan is Plan.TEAM and (store.view(order_id).seat_quantity or 0) != 1
+                and os.environ.get("GSS_TEAM_ALLOW_MULTI_SEAT", "").strip() not in {"1", "true"}):
             raise _error(status.HTTP_400_BAD_REQUEST, ErrorCode.TEAM_SINGLE_SEAT_ONLY,
                          "Team 付款只允许单席位，请按 1 席位下单")
         from .protocol_cards import BindProtocolRequest, bind_and_pay_protocol
