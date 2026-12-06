@@ -156,6 +156,19 @@ class ChatGPTTeamDriver:
         try:
             from urllib.parse import urlencode
             url = f"{STRIPE_BASE}/v1/elements/sessions?" + urlencode(params)
+            logger.info("team_flow_proxy client_proxy=%s http_proxy=%s stripe_proxy=%s",
+                        bool(getattr(self.client, "proxy", None)),
+                        bool(getattr(getattr(self.client, "http", None), "proxy", None)),
+                        bool(getattr(getattr(self.client, "stripe_http", None), "proxy", None)))
+            try:
+                sess = self.client.stripe_http
+                cookies = getattr(sess, "cookies", None)
+                names = sorted(getattr(cookies, "keys", lambda: [])()) if cookies is not None else []
+                logger.info("team_flow_stripe_session impersonate=%s cookies=%s",
+                            getattr(sess, "impersonate", None) or getattr(sess, "_impersonate", None) or "-",
+                            names[:8])
+            except Exception:  # noqa: BLE001
+                pass
             logger.info("team_flow_elements_url has_secret=%s len=%s",
                         "customer_session_client_secret=" in url, len(url))
             response = self.client.stripe_http.get(url, timeout=self.client.timeout)
@@ -239,6 +252,12 @@ def create_team_checkout_via_flow(client: ChatGPTClient, *, country: str, curren
     """Run the capture-ordered flow and return the same shape as create_checkout."""
     try:
         client.apply_region_defaults(country)
+    except Exception:  # noqa: BLE001
+        pass
+    # The Stripe session may have been created before the order proxy was set;
+    # rebuild it so Elements is called from the same exit as the checkout.
+    try:
+        client._stripe_http = None
     except Exception:  # noqa: BLE001
         pass
     driver = ChatGPTTeamDriver(client, country=country, currency=currency,
