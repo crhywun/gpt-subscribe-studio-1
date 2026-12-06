@@ -196,6 +196,7 @@ class TeamHarProtocol(PlusHarProtocol):
             # The creation flow already opened an Elements session; reuse its customer
             # instead of demanding a match from a second, independent session.
             self.customer_id = recorded
+            self._operations["team_customer_pinned"] = 1
         super()._elements_session()
         if not recorded and previous and self.customer_id and previous != self.customer_id:
             raise invalid("Team Elements 返回不同的 Customer")

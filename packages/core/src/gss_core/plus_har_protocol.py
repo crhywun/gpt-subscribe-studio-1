@@ -830,8 +830,14 @@ class PlusHarProtocol:
         # Validate this response's candidate before changing the persisted identity.
         with self._write_lock:
             originals = (self.customer_id, self._operations.get("customer_id"))
-            if not customer_id.startswith("cus_") or any(value and customer_id != value for value in originals):
+            pinned = bool(self._operations.get("team_customer_pinned"))
+            if not customer_id.startswith("cus_") or (
+                    not pinned and any(value and customer_id != value for value in originals)):
                 raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Stripe Elements 付款 Customer 缺失或与原结账不匹配")
+            if pinned and self.customer_id.startswith("cus_"):
+                # The creation flow already opened an Elements session; keep its
+                # customer instead of letting a second session replace it.
+                customer_id = self.customer_id
             self.customer_id = customer_id
             self._operations["customer_id"] = customer_id
         cap = payload.get("passive_captcha") if isinstance(payload.get("passive_captcha"), dict) else {}
