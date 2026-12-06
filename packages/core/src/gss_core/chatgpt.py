@@ -1911,6 +1911,10 @@ class ChatGPTClient:
             currency=currency or str(init_payload.get("currency") or ""),
             stripe_js_id=stripe_js_id or uuid.uuid4().hex,
         )
+        logger.info("elements_resp customer=%s error=%s keys=%s",
+                    bool((elements or {}).get("customer")),
+                    str((elements or {}).get("customer_error"))[:100],
+                    sorted(elements or {})[:8])
         elements_session_id = str(
             elements.get("session_id") or init_payload.get("elements_session_id") or ""
         )
