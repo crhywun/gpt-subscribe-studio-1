@@ -69,6 +69,8 @@ class ChatGPTTeamDriver:
 
     # ── phases ─────────────────────────────────────────────────────────────
     def create(self, seats: int) -> Dict[str, Any]:
+        import time as _t
+        self._t0 = _t.time()
         body = _checkout_body(plan="team", country=self.country, currency=self.currency,
                               workspace_name=self.workspace_name, seat_quantity=seats,
                               price_interval=self.price_interval, provisional_seats=seats)
@@ -177,6 +179,11 @@ class ChatGPTTeamDriver:
             payload = _json(response)
         except Exception as exc:  # noqa: BLE001
             return {"elements": "error", "error": type(exc).__name__}
+        logger.info("create_elements status=%s customer=%s err=%s elapsed=%.1fs",
+                    getattr(response, "status_code", 0),
+                    bool((payload or {}).get("customer") if isinstance(payload, dict) else False),
+                    str((payload or {}).get("customer_error"))[:80] if isinstance(payload, dict) else "-",
+                    __import__("time").time() - float(getattr(self, "_t0", __import__("time").time())))
         customer = ""
         if isinstance(payload, dict):
             node = payload.get("customer")
