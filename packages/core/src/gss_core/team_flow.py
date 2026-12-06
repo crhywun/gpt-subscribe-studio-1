@@ -84,3 +84,81 @@ class TeamFlow:
         keep = set(PHASES[:index])
         done = [p for p in self.checkpoint.get("completed", []) if p in keep]
         self.checkpoint["completed"] = done
+
+
+class TeamDriver:
+    """The operations the flow needs; the real client and tests both implement it."""
+
+    def create(self, seats: int) -> Dict[str, Any]:  # pragma: no cover - interface
+        raise NotImplementedError
+
+    def read(self) -> Dict[str, Any]:  # pragma: no cover
+        raise NotImplementedError
+
+    def update_email(self) -> None:  # pragma: no cover
+        raise NotImplementedError
+
+    def elements(self) -> Dict[str, Any]:  # pragma: no cover
+        raise NotImplementedError
+
+    def update_seats(self, seats: int) -> Dict[str, Any]:  # pragma: no cover
+        raise NotImplementedError
+
+    def consumers(self) -> None:  # pragma: no cover
+        raise NotImplementedError
+
+    def taxes(self) -> Dict[str, Any]:  # pragma: no cover
+        raise NotImplementedError
+
+    def update_tax_id(self) -> Dict[str, Any]:  # pragma: no cover
+        raise NotImplementedError
+
+
+def build_handlers(driver: TeamDriver, *, initial_seats: int = 5,
+                   target_seats: int = 1) -> Dict[str, Callable[[TeamFlow], Any]]:
+    """Wire the capture order onto a driver.
+
+    The checkout is always created with `initial_seats` (the platform floor the
+    capture used) and only then updated to `target_seats`.
+    """
+
+    def create(flow: TeamFlow):
+        return driver.create(initial_seats)
+
+    def read(flow: TeamFlow):
+        return driver.read()
+
+    def update_email(flow: TeamFlow):
+        driver.update_email()
+        return {"email_sent": True}
+
+    def elements_before(flow: TeamFlow):
+        return driver.elements()
+
+    def update_seats(flow: TeamFlow):
+        return driver.update_seats(target_seats)
+
+    def elements_after(flow: TeamFlow):
+        return driver.elements()
+
+    def consumers(flow: TeamFlow):
+        driver.consumers()
+        return {"consumers_done": True}
+
+    def taxes(flow: TeamFlow):
+        return driver.taxes()
+
+    def update_tax_id(flow: TeamFlow):
+        return driver.update_tax_id()
+
+    return {
+        "create": create,
+        "read": read,
+        "update_email": update_email,
+        "elements_before_update": elements_before,
+        "update_seats": update_seats,
+        "elements_after_update": elements_after,
+        "consumers": consumers,
+        "taxes": taxes,
+        "update_tax_id": update_tax_id,
+    }
