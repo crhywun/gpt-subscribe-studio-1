@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import logging
 import os
 import uuid
 from typing import Any, Dict, List, Optional
@@ -16,6 +17,7 @@ from gss_core.chatgpt import (APP_BASE, TEAM_SESSION_HEADERS, ChatGPTClient, Che
                              _checkout_body, _json, _taxes_body, stripe_checkout_id)
 
 PROCESSOR = "openai_llc"
+logger = logging.getLogger("gss.team_flow")
 
 #: 灰度开关：GSS_TEAM_FLOW=flow 时 Team 建单走状态机，默认仍走旧路径。
 FLOW_ENV = "GSS_TEAM_FLOW"
@@ -224,6 +226,8 @@ def create_team_checkout_via_flow(client: ChatGPTClient, *, country: str, curren
     minor = int(checkpoint.get("taxes_total_minor") or checkpoint.get("update_total_minor") or 0)
     if not driver.checkout_id or not minor:
         raise RuntimeError("flow 未产出可付款的结账")
+    logger.info("team_flow_customer customer_id=%s elements=%s",
+                driver.customer_id or "-", checkpoint.get("elements_after_update") or "-")
     if team_context is not None:
         team_context.update({
             "checkout_id": driver.checkout_id,
