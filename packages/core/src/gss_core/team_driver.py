@@ -41,6 +41,7 @@ class ChatGPTTeamDriver:
         self.workspace_id = ""
         self.customer_id = ""
         self.stripe_session_id = ""
+        self.customer_session_secret = ""
         self.return_url = ""
         self.workspace_error = ""
         self.existing_account_ids: List[str] = []
@@ -74,6 +75,7 @@ class ChatGPTTeamDriver:
         if not self.checkout_id:
             raise RuntimeError("create 未返回 checkout_session_id")
         self.return_url = str(payload.get("confirm_return_url") or "")
+        self.customer_session_secret = str(payload.get("customer_session_client_secret") or "")
         try:
             self.stripe_session_id = stripe_checkout_id(payload, str(payload.get("url") or ""), self.checkout_id)
         except Exception:  # noqa: BLE001
@@ -112,19 +114,41 @@ class ChatGPTTeamDriver:
         amount = self.checkpoint_total()
         if not (self.publishable_key and amount):
             return {"elements": "skipped"}
-        payload = self.client._fetch_elements_session(session_id=(self.stripe_session_id or self.checkout_id),
-                                            publishable_key=self.publishable_key, amount=amount,
-                                            currency=self.currency,
-                                            stripe_js_id=(getattr(getattr(self.client, "device", None),
-                                                                  "stripe_js_id", "")
-                                                          or getattr(self.client, "stripe_js_id", "")))
+        # Capture params: no checkout_session_id, plus betas / timezone / customer secret.
+        params = {
+            "type": "deferred_intent",
+            "deferred_intent[mode]": "subscription",
+            "deferred_intent[amount]": str(amount),
+            "deferred_intent[currency]": self.currency.lower(),
+            "deferred_intent[setup_future_usage]": "off_session",
+            "deferred_intent[payment_method_types][0]": "link",
+            "deferred_intent[payment_method_types][1]": "card",
+            "client_betas[0]": "elements_link_signup_beta_1",
+            "browser_timezone": str(getattr(self.client, "browser_timezone", "") or "Asia/Tokyo"),
+            "elements_init_source": "stripe.elements",
+            "referrer_host": "chatgpt.com",
+            "locale": str((getattr(self.client, "language", "") or "en-US").split("-")[0] or "en"),
+            "stripe_js_id": (getattr(getattr(self.client, "device", None), "stripe_js_id", "")
+                             or getattr(self.client, "stripe_js_id", "")),
+            "key": self.publishable_key,
+            "_stripe_version": "2025-03-31.basil",
+        }
+        if self.customer_session_secret:
+            params["customer_session_client_secret"] = self.customer_session_secret
+        from gss_core.chatgpt import STRIPE_BASE
+        try:
+            response = self.client.stripe_http.get(f"{STRIPE_BASE}/v1/elements/sessions",
+                                                   params=params, timeout=self.client.timeout)
+            payload = _json(response)
+        except Exception as exc:  # noqa: BLE001
+            return {"elements": "error", "error": type(exc).__name__}
         customer = ""
         if isinstance(payload, dict):
             customer = str(((payload.get("customer") or {}).get("id")) or payload.get("customer") or "")
         if customer:
             self.customer_id = customer
-        status = "ok" if customer else "no_customer"
-        return {"elements": status, "elements_amount": amount, "customer_id": customer}
+        return {"elements": "ok" if customer else "no_customer", "elements_amount": amount,
+                "customer_id": customer, "http": getattr(response, "status_code", 0)}
 
     def checkpoint_total(self) -> int:
         """当前阶段可用的金额：优先用最近一次读到的总额。"""
