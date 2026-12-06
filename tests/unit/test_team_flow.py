@@ -132,3 +132,15 @@ def test_real_driver_maps_phases_to_client_calls():
     assert ("seats", 1) in client.updates
     assert len(client.elements) == 2
     assert flow.checkpoint["create_total_minor"] == 524400
+
+
+def test_flow_entry_returns_a_payable_checkout():
+    from gss_core.team_driver import create_team_checkout_via_flow
+
+    client = _FakeClient()
+    client.account_id = "acc_x"
+    created = create_team_checkout_via_flow(client, country="EG", currency="EGP",
+                                            workspace_name="W", billing={"country": "US"})
+    assert created.checkout_session_id == "oaics_x"
+    assert str(created.amount) == "920.00"
+    assert created.checkout_url.endswith("/oaics_x")

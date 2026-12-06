@@ -6,7 +6,11 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
-from gss_core.chatgpt import APP_BASE, TEAM_SESSION_HEADERS, ChatGPTClient, _checkout_body, _json, _taxes_body
+from decimal import Decimal
+
+from gss_core.team_flow import TeamFlow, build_handlers
+from gss_core.chatgpt import (APP_BASE, TEAM_SESSION_HEADERS, ChatGPTClient, CheckoutSession,
+                             _checkout_body, _json, _taxes_body)
 
 PROCESSOR = "openai_llc"
 
@@ -120,3 +124,29 @@ class ChatGPTTeamDriver:
         payload = self._post("/backend-api/payments/checkout/update_tax_id",
                              {"checkout_session_id": self.checkout_id, "tax_id_info": None})
         return {"tax_id": bool(payload.get("success", True))}
+
+
+def create_team_checkout_via_flow(client: ChatGPTClient, *, country: str, currency: str,
+                                 workspace_name: str, price_interval: str = "month",
+                                 billing: Optional[Dict[str, str]] = None,
+                                 target_seats: int = 1) -> CheckoutSession:
+    """Run the capture-ordered flow and return the same shape as create_checkout."""
+    driver = ChatGPTTeamDriver(client, country=country, currency=currency,
+                               workspace_name=workspace_name, price_interval=price_interval,
+                               billing=billing)
+    flow = TeamFlow(handlers=build_handlers(driver, initial_seats=5, target_seats=target_seats))
+    checkpoint = flow.run(until="taxes")
+    minor = int(checkpoint.get("taxes_total_minor") or checkpoint.get("update_total_minor") or 0)
+    if not driver.checkout_id or not minor:
+        raise RuntimeError("flow 未产出可付款的结账")
+    return CheckoutSession(
+        checkout_session_id=driver.checkout_id,
+        publishable_key=driver.publishable_key,
+        account_id=getattr(client, "account_id", ""),
+        checkout_url=f"{APP_BASE}/checkout/{PROCESSOR}/{driver.checkout_id}",
+        currency=currency,
+        amount=(Decimal(minor) / 100).quantize(Decimal("0.01")),
+        processor_entity=PROCESSOR,
+        checkout_kind="custom",
+        billing=dict(billing) if billing else None,
+    )
