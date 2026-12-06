@@ -147,6 +147,8 @@ class ChatGPTTeamDriver:
         }
         if self.customer_session_secret:
             params["customer_session_client_secret"] = self.customer_session_secret
+        logger.info("team_flow_elements_params secret=%s keys=%s",
+                    bool(self.customer_session_secret), sorted(params))
         from gss_core.chatgpt import STRIPE_BASE
         try:
             response = self.client.stripe_http.get(f"{STRIPE_BASE}/v1/elements/sessions",
@@ -226,6 +228,10 @@ def create_team_checkout_via_flow(client: ChatGPTClient, *, country: str, curren
                                  target_seats: int = 1,
                                  team_context: Optional[Dict[str, Any]] = None) -> CheckoutSession:
     """Run the capture-ordered flow and return the same shape as create_checkout."""
+    try:
+        client.apply_region_defaults(country)
+    except Exception:  # noqa: BLE001
+        pass
     driver = ChatGPTTeamDriver(client, country=country, currency=currency,
                                workspace_name=workspace_name, price_interval=price_interval,
                                billing=billing)
