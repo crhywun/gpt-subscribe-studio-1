@@ -197,6 +197,8 @@ class TeamHarProtocol(PlusHarProtocol):
             # instead of demanding a match from a second, independent session.
             self.customer_id = recorded
             self._operations["team_customer_pinned"] = 1
+        if recorded:
+            self._elements_customer_secret = str(self.team_context.get("customer_session_secret") or "")
         super()._elements_session()
         if not recorded and previous and self.customer_id and previous != self.customer_id:
             raise invalid("Team Elements 返回不同的 Customer")

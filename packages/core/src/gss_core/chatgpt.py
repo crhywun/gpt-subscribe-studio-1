@@ -2203,14 +2203,20 @@ class ChatGPTClient:
             "deferred_intent[setup_future_usage]": "off_session",
             "deferred_intent[payment_method_types][0]": "card",
             "deferred_intent[payment_method_types][1]": "link",
-            "checkout_session_id": session_id,
             "stripe_js_id": stripe_js_id,
             "key": publishable_key,
             "_stripe_version": STRIPE_CHECKOUT_API_VERSION,
-            "elements_init_source": "custom_checkout",
+            "elements_init_source": "stripe.elements",
             "referrer_host": "chatgpt.com",
             "locale": str((self.language or "en-US").split("-")[0] or "en"),
         }
+        secret = str(getattr(self, "_elements_customer_secret", "") or "")
+        if secret:
+            params["customer_session_client_secret"] = secret
+            params["client_betas[0]"] = "elements_link_signup_beta_1"
+            params["browser_timezone"] = str(getattr(self, "browser_timezone", "") or "Asia/Tokyo")
+        else:
+            params["checkout_session_id"] = session_id
         try:
             response = getter(
                 f"{STRIPE_BASE}/v1/elements/sessions",

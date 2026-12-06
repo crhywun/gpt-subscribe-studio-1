@@ -242,6 +242,7 @@ def create_team_checkout_via_flow(client: ChatGPTClient, *, country: str, curren
             "checkout_id": driver.checkout_id,
             "workspace_id": driver.workspace_id,
             "customer_id": driver.customer_id,
+            "customer_session_secret": driver.customer_session_secret,
             "quote": {"amount_minor": minor, "currency": currency,
                       "seat_quantity": target_seats, "price_interval": price_interval},
         })
