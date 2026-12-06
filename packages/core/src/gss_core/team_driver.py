@@ -127,7 +127,7 @@ class ChatGPTTeamDriver:
         return str(uuid.uuid4())
 
     def elements(self) -> Dict[str, Any]:
-        amount = self.checkpoint_total()
+        amount = int(getattr(self, "elements_amount", 0) or 0) or self.checkpoint_total()
         if not (self.publishable_key and amount):
             return {"elements": "skipped"}
         # Capture params: no checkout_session_id, plus betas / timezone / customer secret.
@@ -169,8 +169,10 @@ class ChatGPTTeamDriver:
                             names[:8])
             except Exception:  # noqa: BLE001
                 pass
-            logger.info("team_flow_elements_url has_secret=%s len=%s",
-                        "customer_session_client_secret=" in url, len(url))
+            masked = url.replace(str(self.customer_session_secret), "***")
+            logger.info("team_flow_elements_url %s", masked[:600])
+            hdrs = getattr(getattr(self.client.stripe_http, "_client", None), "headers", {}) or {}
+            logger.info("team_flow_elements_headers %s", sorted(hdrs)[:12])
             response = self.client.stripe_http.get(url, timeout=self.client.timeout)
             payload = _json(response)
         except Exception as exc:  # noqa: BLE001

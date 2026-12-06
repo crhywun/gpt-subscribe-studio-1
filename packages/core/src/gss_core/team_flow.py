@@ -133,12 +133,16 @@ def build_handlers(driver: TeamDriver, *, initial_seats: int = 5,
         return {"email_sent": True}
 
     def elements_before(flow: TeamFlow):
+        if hasattr(driver, "elements_amount"):
+            driver.elements_amount = int(flow.checkpoint.get("create_total_minor") or 0)
         return driver.elements()
 
     def update_seats(flow: TeamFlow):
         return driver.update_seats(target_seats)
 
     def elements_after(flow: TeamFlow):
+        if hasattr(driver, "elements_amount"):
+            driver.elements_amount = int(flow.checkpoint.get("update_total_minor") or 0)
         return driver.elements()
 
     def consumers(flow: TeamFlow):
