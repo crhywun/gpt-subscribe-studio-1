@@ -1890,6 +1890,9 @@ def run_har_context(
         billing=billing or {},
         proxy=getattr(client, "proxy", None),
         currency=currency,
+        # Pin the device derivation to the country the order was created in;
+        # billing may switch to a US address later and must not fork the device.
+        fingerprint_country=str(context.get("country") or ""),
         customer_session_client_secret=str(spec.get("customer_session_client_secret") or ""),
         email=str((billing or {}).get("email") or ""),
         country=country,
