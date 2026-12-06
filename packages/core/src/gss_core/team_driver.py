@@ -12,7 +12,7 @@ from decimal import Decimal
 from gss_core.team_checkout import workspace_from_return
 from gss_core.team_flow import TeamFlow, build_handlers
 from gss_core.chatgpt import (APP_BASE, TEAM_SESSION_HEADERS, ChatGPTClient, CheckoutSession,
-                             _checkout_body, _json, _taxes_body)
+                             _checkout_body, _json, _taxes_body, stripe_checkout_id)
 
 PROCESSOR = "openai_llc"
 
@@ -40,6 +40,7 @@ class ChatGPTTeamDriver:
         self.publishable_key = ""
         self.workspace_id = ""
         self.customer_id = ""
+        self.stripe_session_id = ""
         self.return_url = ""
         self.workspace_error = ""
         self.existing_account_ids: List[str] = []
@@ -73,6 +74,10 @@ class ChatGPTTeamDriver:
         if not self.checkout_id:
             raise RuntimeError("create 未返回 checkout_session_id")
         self.return_url = str(payload.get("confirm_return_url") or "")
+        try:
+            self.stripe_session_id = stripe_checkout_id(payload, str(payload.get("url") or ""), self.checkout_id)
+        except Exception:  # noqa: BLE001
+            self.stripe_session_id = ""
         create_total = self._total_minor(payload)
         if create_total:
             self._last_total = create_total
@@ -107,7 +112,7 @@ class ChatGPTTeamDriver:
         amount = self.checkpoint_total()
         if not (self.publishable_key and amount):
             return {"elements": "skipped"}
-        payload = self.client._fetch_elements_session(session_id=self.checkout_id,
+        payload = self.client._fetch_elements_session(session_id=(self.stripe_session_id or self.checkout_id),
                                             publishable_key=self.publishable_key, amount=amount,
                                             currency=self.currency,
                                             stripe_js_id=(getattr(getattr(self.client, "device", None),
@@ -118,7 +123,8 @@ class ChatGPTTeamDriver:
             customer = str(((payload.get("customer") or {}).get("id")) or payload.get("customer") or "")
         if customer:
             self.customer_id = customer
-        return {"elements": "ok", "elements_amount": amount, "customer_id": customer}
+        status = "ok" if customer else "no_customer"
+        return {"elements": status, "elements_amount": amount, "customer_id": customer}
 
     def checkpoint_total(self) -> int:
         """当前阶段可用的金额：优先用最近一次读到的总额。"""
