@@ -66,3 +66,40 @@ systemctl daemon-reload && systemctl restart gss-api
 - `_fetch_elements_session` 是 Plus 与 Team 共用的，任何改动必须保持 Plus 行为不变（第 30 轮曾因此回滚一次）；
 - 付款侧 customer 复用逻辑在 `plus_har_protocol.py:834` 附近，`team_customer_pinned` 标记由 `TeamHarProtocol._elements_session` 置位；
 - `team_context` 的传递链：`adapter.py:189` → `orders.py:495` → `protocol_cards.py:157`。
+
+## 2026-12-06 追加：Elements customer 问题的实测记录
+
+### 现象
+
+付款阶段报 `Stripe Elements 付款 Customer 缺失或与原结账不匹配`。打开日志后拿到 Stripe 的真实原因：
+
+```
+pay_elements_req status=200 customer=False
+customer_error = {'error_message': 'The session has expired. Please go back and try again.'}
+```
+
+### 已排除的解释
+
+| 假设 | 实验 | 结论 |
+|---|---|---|
+| TTL / 耗时过长 | 机器直跑全流程仅 **21 秒**（create 0s → taxes 21s） | 不是时间问题 |
+| API 建单后延迟 | API 在建单后 **8.2 秒** 即报 expired | 不是延迟问题 |
+| secret 过期 | 付款前重新读结账刷新 `cuss_secret` | 无变化 |
+| 建单账单国家不一致 | 探测用 US 地址建单，第一次 Elements 同样无 customer | 不是账单国家 |
+| 代理未生效 | 强制重建两个会话，`stripe_proxies=True` | 代理已生效，无变化 |
+| 参数集 | 17 个键与抓包 14 键对应，逐项一致 | 不是参数 |
+
+### 当前掌握的关键差异
+
+| 调用 | 探测进程 | API 进程 |
+|---|---|---|
+| 第一次 Elements（update 前） | 无 customer | 无 customer + expired |
+| 第二次 Elements（update 后） | **有 customer（cus_…）** | 无 customer + expired |
+
+### 下一步唯一实验
+
+在探测进程里分别打印两次 Elements 的 `status / customer / customer_error`，与 API 已有日志逐字段对照。若确认"探测第二次成功、API 第二次 expired"，则重点检查：
+
+1. 两次调用是否使用了**同一份 checkout**（API 的订单 session 与探测的 raw session 是否同一账号）；
+2. `checkout_session_id` 在两次调用间是否被替换；
+3. 是否存在并发（订单流程内两次建单）导致 checkout 被覆盖。
