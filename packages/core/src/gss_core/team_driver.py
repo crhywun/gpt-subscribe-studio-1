@@ -95,6 +95,9 @@ class ChatGPTTeamDriver:
                                         headers=self._headers(route), timeout=self.client.timeout)
         payload = _json(response)
         self.page_url = f"{APP_BASE}/checkout/{PROCESSOR}/{self.checkout_id}"
+        fresh = str(payload.get("customer_session_client_secret") or "")
+        if fresh:
+            self.customer_session_secret = fresh
         return_url = str(payload.get("confirm_return_url") or self.return_url or "")
         if return_url:
             try:
@@ -151,8 +154,11 @@ class ChatGPTTeamDriver:
                     bool(self.customer_session_secret), sorted(params))
         from gss_core.chatgpt import STRIPE_BASE
         try:
-            response = self.client.stripe_http.get(f"{STRIPE_BASE}/v1/elements/sessions",
-                                                   params=params, timeout=self.client.timeout)
+            from urllib.parse import urlencode
+            url = f"{STRIPE_BASE}/v1/elements/sessions?" + urlencode(params)
+            logger.info("team_flow_elements_url has_secret=%s len=%s",
+                        "customer_session_client_secret=" in url, len(url))
+            response = self.client.stripe_http.get(url, timeout=self.client.timeout)
             payload = _json(response)
         except Exception as exc:  # noqa: BLE001
             return {"elements": "error", "error": type(exc).__name__}
@@ -189,6 +195,9 @@ class ChatGPTTeamDriver:
         updated = self._total_minor(session or payload)
         if updated:
             self._last_total = updated
+        fresh_secret = str((session or {}).get("customer_session_client_secret") or payload.get("customer_session_client_secret") or "")
+        if fresh_secret:
+            self.customer_session_secret = fresh_secret
         ret = str((session or {}).get("confirm_return_url") or payload.get("confirm_return_url") or self.return_url or "")
         if ret and not self.workspace_id:
             self.return_url = ret
