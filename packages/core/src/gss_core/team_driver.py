@@ -233,6 +233,9 @@ def create_team_checkout_via_flow(client: ChatGPTClient, *, country: str, curren
     minor = int(checkpoint.get("taxes_total_minor") or checkpoint.get("update_total_minor") or 0)
     if not driver.checkout_id or not minor:
         raise RuntimeError("flow 未产出可付款的结账")
+    logger.info("team_flow_client device=%s js=%s secret=%s",
+                bool(getattr(driver.client, "device", None)), driver._stripe_js_id()[:8] or "-",
+                bool(driver.customer_session_secret))
     logger.info("team_flow_customer customer_id=%s js=%s elements_http=%s elements_state=%s",
                 driver.customer_id or "-", driver._stripe_js_id()[:12] or "-",
                 checkpoint.get("http") or checkpoint.get("elements_before_update", {}).get("http") or "-",
