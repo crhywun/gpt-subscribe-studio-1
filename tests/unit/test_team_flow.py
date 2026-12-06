@@ -1,4 +1,4 @@
-from gss_core.team_flow import PHASES, TeamFlow, TeamFlowError
+from gss_core.team_flow import PHASES, TeamFlow, TeamFlowError, build_handlers
 
 
 def test_phase_order_matches_the_capture():
@@ -76,3 +76,59 @@ def test_handlers_reproduce_the_capture_order():
         ("update_seats", 1), ("elements",), ("consumers",), ("taxes",), ("update_tax_id",),
     ]
     assert flow.checkpoint["checkout_id"] == "oaics_x"
+
+
+class _FakeClient:
+    def __init__(self):
+        self.email = "a@b.c"
+        self.device = type("D", (), {"stripe_js_id": "js_x"})()
+        self.timeout = 10
+        self.posts = []
+        self.updates = []
+        self.elements = []
+
+    def _route_headers(self, route, page_url=""):
+        return {"X-Route": route}
+
+    class _Http:
+        def __init__(self, outer):
+            self.outer = outer
+
+        def post(self, url, json=None, headers=None, timeout=None):
+            self.outer.posts.append((url, json))
+            return type("R", (), {"status_code": 200, "json": lambda self=None: {
+                "checkout_session_id": "oaics_x", "publishable_key": "pk_x",
+                "checkout_state": {"total": {"total": {"minorUnitsAmount": 524400}}}}})()
+
+        def get(self, url, params=None, headers=None, timeout=None):
+            return type("R", (), {"status_code": 200, "json": lambda self=None: {
+                "checkout_state": {"total": {"total": {"minorUnitsAmount": 524400}}},
+                "business_minimum_seats": 1}})()
+
+    @property
+    def http(self):
+        return _FakeClient._Http(self)
+
+    def _update_checkout_email(self, session_id, email, page_url=""):
+        self.updates.append(("email", session_id, email))
+
+    def _fetch_elements_session(self, **kwargs):
+        self.elements.append(kwargs)
+        return {}
+
+    def _update_team_checkout(self, session_id, **kwargs):
+        self.updates.append(("seats", kwargs.get("seat_quantity")))
+        return {"checkout_session": {"checkout_state": {"total": {"total": {"minorUnitsAmount": 92000}}}}}
+
+
+def test_real_driver_maps_phases_to_client_calls():
+    from gss_core.team_driver import ChatGPTTeamDriver
+
+    client = _FakeClient()
+    driver = ChatGPTTeamDriver(client, country="EG", currency="EGP", workspace_name="W")
+    flow = TeamFlow(handlers=build_handlers(driver))
+    flow.run(until="taxes")
+    assert client.updates[0] == ("email", "oaics_x", "a@b.c")
+    assert ("seats", 1) in client.updates
+    assert len(client.elements) == 2
+    assert flow.checkpoint["create_total_minor"] == 524400

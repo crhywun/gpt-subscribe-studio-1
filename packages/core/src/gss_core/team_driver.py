@@ -1,0 +1,122 @@
+"""TeamDriver 的真实实现：把状态机的 8 个阶段映射到 ChatGPT 客户端调用。
+
+只在 `GSS_TEAM_FLOW=flow` 时启用；默认仍走旧的同步建单路径，便于随时回退。
+"""
+from __future__ import annotations
+
+from typing import Any, Dict, Optional
+
+from gss_core.chatgpt import APP_BASE, TEAM_SESSION_HEADERS, ChatGPTClient, _checkout_body, _json, _taxes_body
+
+PROCESSOR = "openai_llc"
+
+
+class ChatGPTTeamDriver:
+    """One Team checkout, advanced one phase at a time."""
+
+    def __init__(self, client: ChatGPTClient, *, country: str, currency: str,
+                 workspace_name: str, price_interval: str = "month",
+                 billing: Optional[Dict[str, str]] = None) -> None:
+        self.client = client
+        self.country = country
+        self.currency = currency
+        self.workspace_name = workspace_name
+        self.price_interval = price_interval
+        self.billing = billing or {}
+        self.checkout_id = ""
+        self.publishable_key = ""
+        self.page_url = f"{APP_BASE}/"
+
+    # ── helpers ────────────────────────────────────────────────────────────
+    def _headers(self, route: str) -> Dict[str, str]:
+        return {**self.client._route_headers(route, page_url=self.page_url), **TEAM_SESSION_HEADERS}
+
+    def _post(self, route: str, body: Dict[str, Any]) -> Dict[str, Any]:
+        response = self.client.http.post(APP_BASE + route, json=body,
+                                         headers=self._headers(route), timeout=self.client.timeout)
+        if int(getattr(response, "status_code", 0) or 0) >= 400:
+            raise RuntimeError(f"{route} HTTP {response.status_code}")
+        return _json(response)
+
+    def _total_minor(self, payload: Dict[str, Any]) -> int:
+        node = payload.get("checkout_session") if isinstance(payload.get("checkout_session"), dict) else payload
+        total = ((node or {}).get("checkout_state") or {}).get("total") or {}
+        value = (total.get("total") or {}).get("minorUnitsAmount")
+        return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+    # ── phases ─────────────────────────────────────────────────────────────
+    def create(self, seats: int) -> Dict[str, Any]:
+        body = _checkout_body(plan="team", country=self.country, currency=self.currency,
+                              workspace_name=self.workspace_name, seat_quantity=seats,
+                              price_interval=self.price_interval, provisional_seats=seats)
+        payload = self._post("/backend-api/payments/checkout", body)
+        self.checkout_id = str(payload.get("checkout_session_id") or "")
+        self.publishable_key = str(payload.get("publishable_key") or "")
+        if not self.checkout_id:
+            raise RuntimeError("create 未返回 checkout_session_id")
+        create_total = self._total_minor(payload)
+        if create_total:
+            self._last_total = create_total
+        return {"checkout_id": self.checkout_id, "publishable_key": self.publishable_key,
+                "create_total_minor": create_total}
+
+    def read(self) -> Dict[str, Any]:
+        route = f"/backend-api/payments/checkout/{PROCESSOR}/{self.checkout_id}"
+        response = self.client.http.get(APP_BASE + route, params={"supports_business_seat_offer": "true"},
+                                        headers=self._headers(route), timeout=self.client.timeout)
+        payload = _json(response)
+        self.page_url = f"{APP_BASE}/checkout/{PROCESSOR}/{self.checkout_id}"
+        return {"read_total_minor": self._total_minor(payload),
+                "business_minimum_seats": payload.get("business_minimum_seats")}
+
+    def update_email(self) -> None:
+        email = str(getattr(self.client, "email", "") or "")
+        if email:
+            self.client._update_checkout_email(self.checkout_id, email, self.page_url)
+
+    def elements(self) -> Dict[str, Any]:
+        amount = self.checkpoint_total()
+        if not (self.publishable_key and amount):
+            return {"elements": "skipped"}
+        self.client._fetch_elements_session(session_id=self.checkout_id,
+                                            publishable_key=self.publishable_key, amount=amount,
+                                            currency=self.currency,
+                                            stripe_js_id=(getattr(getattr(self.client, "device", None),
+                                                                  "stripe_js_id", "")
+                                                          or getattr(self.client, "stripe_js_id", "")))
+        return {"elements": "ok", "elements_amount": amount}
+
+    def checkpoint_total(self) -> int:
+        """当前阶段可用的金额：优先用最近一次读到的总额。"""
+        return int(getattr(self, "_last_total", 0) or 0)
+
+    def update_seats(self, seats: int) -> Dict[str, Any]:
+        payload = self.client._update_team_checkout(
+            self.checkout_id, processor_entity=PROCESSOR, plan_name="chatgptteamplan",
+            price_interval=self.price_interval, seat_quantity=seats, page_url=self.page_url,
+            extra_headers=TEAM_SESSION_HEADERS)
+        session = payload.get("checkout_session") if isinstance(payload.get("checkout_session"), dict) else {}
+        updated = self._total_minor(session or payload)
+        if updated:
+            self._last_total = updated
+        return {"update_total_minor": updated, "seats": seats}
+
+    def consumers(self) -> None:
+        route = "/v1/consumers/sessions/lookup"
+        try:
+            self.client.stripe_http.post(f"https://api.stripe.com{route}",
+                                         data={"key": self.publishable_key}, timeout=self.client.timeout)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def taxes(self) -> Dict[str, Any]:
+        body = _taxes_body(checkout_id=self.checkout_id, billing=self.billing,
+                           processor=PROCESSOR, currency=self.currency)
+        payload = self._post("/backend-api/payments/checkout/taxes", body)
+        self._last_total = self._total_minor(payload)
+        return {"taxes_total_minor": self._last_total}
+
+    def update_tax_id(self) -> Dict[str, Any]:
+        payload = self._post("/backend-api/payments/checkout/update_tax_id",
+                             {"checkout_session_id": self.checkout_id, "tax_id_info": None})
+        return {"tax_id": bool(payload.get("success", True))}
