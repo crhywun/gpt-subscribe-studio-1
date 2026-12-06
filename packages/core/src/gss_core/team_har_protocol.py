@@ -6,11 +6,15 @@ explicit payment call. Status reads never invoke that loader or a confirmation.
 """
 from __future__ import annotations
 
+import logging
+
 import os
 import time
 from copy import deepcopy
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
+
+logger = logging.getLogger("gss.team_har")
 
 from gss_core.chatgpt import TEAM_SESSION_HEADERS, _json, payment_intent_from_confirm
 from gss_core.har_telemetry import PHASE_CONFIRM, PHASE_ELEMENTS, PHASE_TAXES, PHASE_TAX_ID, PHASE_TOKEN
@@ -190,6 +194,15 @@ class TeamHarProtocol(PlusHarProtocol):
             raise invalid("Team 原付款报价与当前结账不一致")
 
     def _elements_session(self) -> None:
+        # The customer session secret expires within minutes; refresh it from the
+        # checkout right before Elements or Stripe answers "session has expired".
+        try:
+            fresh = str(self._read_checkout().get("customer_session_client_secret") or "")
+            if fresh:
+                self.cuss_secret = fresh
+                self._operations["cuss_secret"] = fresh
+        except Exception:  # noqa: BLE001
+            logger.info("team_cuss_refresh_failed")
         previous = self.customer_id
         recorded = str(self.team_context.get("customer_id") or "")
         if recorded:
