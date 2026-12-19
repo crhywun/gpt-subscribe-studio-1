@@ -316,9 +316,39 @@ ctoken 的 `guid/muid/sid` 与 `m.stripe.com/6` 返回完全一致，`config_id`
 
 ## 9. 未覆盖
 
-- 3DS：`requires_action` 仍归 `challenge_required`，纯协议不做验证页。
+- 3DS 的挑战页（`acsChallengeMandated=Y`）：停在 `challenge_required` 并把 `acsURL` 放进
+  `next_action`，纯协议不替用户过人机验证；frictionless（`transStatus=Y`）已在第 10 节实现。
   客户端也带不上 `payment_method_options[card][request_three_d_secure]`——`confirmation_tokens`
   与 `payment_intents/{id}/confirm` 都返回 `parameter_unknown`，这个开关只在商户侧建 PI 时生效。
 - `ab.chatgpt.com/v1/initialize`（statsig 初始化，body 是私有编码）与 `ws.chatgpt.com` 不重放。
 - HAR 里 Stripe 的响应体（`elements/sessions`、`confirmation_tokens`、intent confirm）为空，
   字段解析按现有 Stripe 公开结构做防御式读取，缺失时不推断成功。
+
+## 10. Pro 三档（pro_lite / pro / pro_max）
+
+依据 2026-12-18 日本 Pro Max 抓包（`chatgptpromax`，JPY 84000 → US 免税州后 76364，3DS frictionless
+后银行 `card_velocity_exceeded`）：
+
+- **同一份契约**：`PLUS_FAMILY = {plus, pro_lite, pro, pro_max}`；`_validate_plus_checkout`、
+  CToken 绑定、confirm 前重读报价、Intent 校验、`_settle` 对 Pro 三档全部生效。
+- **plan 名与 return URL**：建单 `plan_name = _PLAN_NAME[plan]`（`chatgptprolite` / `chatgptpro` /
+  `chatgptpromax`）；`confirm_return_url` 的 `plan_type` 用 `_PLAN_TYPE[plan]`
+  （`prolite` / `pro` / `promax`）。
+- **付款方式顺序**：Elements 与 CToken 用 checkout 返回的 `payment_method_types`（抓包 `["link","card"]`）。
+- **订阅判定**：`_SUBSCRIPTION_PLANS[plan]` 接受 `pro_lite`/`prolite`/`chatgptprolite`、
+  `pro`/`chatgptpro`/`chatgptproplan`、`pro_max`/`promax`/`chatgptpromax`；成功 Pro 的
+  `/backend-api/subscriptions` 实际字段仍待一次成功单确认。
+- **3DS**：`intent confirm` 返回 `requires_action` + `next_action.type=use_stripe_sdk` 时，
+  `_three_ds()` 只发一次 `POST /v1/3ds2/authenticate`（`source=three_d_secure_2_source`，
+  `browser` JSON 用 `DeviceProfile` 的 locale / 屏幕 / 色深 / 时区 / UA，`browserTZ` 取
+  `Date.getTimezoneOffset()` 符号，`frontend_execution` 是 base64 的 fingerprint 时间戳），
+  成功后回读 Intent 交给 `_settle()`。`acsChallengeMandated=Y` 时返回 `challenge_required`
+  并把 `acsURL` 放进 `next_action`。响应丢失时不重发（`stripe_3ds_started` 标记）。
+- **checkout_attempt_id**：2026-12-18 抓包（Team 7712、Pro Max 6734）的 `checkout/confirm`
+  带 `checkout_attempt_id`：页面在提交时用 `crypto.randomUUID()` 现生成（页面模块 FVCS 只在
+  标准 `cs_`/`oaics_` 结账、自营套餐、非 `cpmt_` 支付方式时生成）；每次提交新一个，服务端
+  此前的响应里没有这个值。`_confirm_body()` 现在每次提交生成 UUIDv4 并记入
+  `context["checkout_attempt_id"]`；旧 checkout_v2（`checkout_protocol._app_confirm`，
+  `GSS_PLUS_ENGINE=legacy`）保持 4 字段旧契约。
+- **API**：`protocol_cards._protocol_order` 与 `orders.py` 的 `shared_protocol` 都放行 Pro 三档。
+- 回归：`tests/unit/test_pro_har_protocol.py`（10 项，含 3DS frictionless、挑战页、响应丢失、顺序）。

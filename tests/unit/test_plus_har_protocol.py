@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from pathlib import Path
 from urllib.parse import parse_qs
 
@@ -306,6 +307,9 @@ def test_confirm_and_intent_bodies_match_capture():
 
     confirm = next(body for method, route, body in engine.app.calls
                    if route == "/backend-api/payments/checkout/confirm")
+    attempt = confirm.pop("checkout_attempt_id")
+    assert uuid.UUID(attempt).version == 4
+    assert engine._operations["checkout_attempt_id"] == attempt
     assert confirm == {
         "checkout_session_id": CHECKOUT_ID,
         "save_payment_method_for_reuse": True,
@@ -522,8 +526,9 @@ def test_elements_refresh_reuses_session_and_current_quote():
 
 
 @pytest.mark.parametrize("amount_minor,expected_keys", [
-    (0, {"checkout_session_id", "confirm_token", "selected_payment_method_type"}),
-    (1363, {"checkout_session_id", "save_payment_method_for_reuse",
+    (0, {"checkout_session_id", "checkout_attempt_id", "confirm_token",
+         "selected_payment_method_type"}),
+    (1363, {"checkout_session_id", "checkout_attempt_id", "save_payment_method_for_reuse",
             "confirm_token", "selected_payment_method_type"}),
 ])
 def test_confirm_body_matches_amount(amount_minor, expected_keys):
@@ -536,6 +541,9 @@ def test_confirm_body_matches_amount(amount_minor, expected_keys):
     engine.ctoken = "ctoken_fixture"
     body = engine._confirm_body()
     assert set(body) == expected_keys
+    assert uuid.UUID(body["checkout_attempt_id"]).version == 4
+    # Each submission mints a new attempt id (the page's crypto.randomUUID()).
+    assert engine._confirm_body()["checkout_attempt_id"] != body["checkout_attempt_id"]
     if amount_minor:
         assert body["save_payment_method_for_reuse"] is True
 

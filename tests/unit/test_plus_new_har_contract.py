@@ -8,6 +8,7 @@ the capture did not contain an independent Intent GET or a recovery run.
 from copy import deepcopy
 from pathlib import Path
 import runpy
+import uuid
 import socket
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
@@ -278,9 +279,13 @@ def test_new_capture_decline_uses_one_elements_and_preserves_original_bindings(m
             "processor": flow.spec["processor"], "amount_minor": 2000,
             "currency": "USD", "customer_id": "cus_fixture"}.items():
         assert binding[key] == expected
-    assert case.merchant_bodies == [{"checkout_session_id": flow.spec["checkout_id"],
+    assert len(case.merchant_bodies) == 1
+    merchant = dict(case.merchant_bodies[0])
+    attempt = merchant.pop("checkout_attempt_id", "")
+    assert uuid.UUID(attempt).version == 4
+    assert merchant == {"checkout_session_id": flow.spec["checkout_id"],
         "save_payment_method_for_reuse": True, "confirm_token": "ctoken_fixture",
-        "selected_payment_method_type": "card"}]
+        "selected_payment_method_type": "card"}
     assert case.confirmation_forms[0]["confirmation_token"] == ["ctoken_fixture"]
     assert case.confirmation_forms[0]["client_secret"] == [flow.secret]
     engine = flow.instances[-1]

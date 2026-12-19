@@ -136,6 +136,7 @@ class PaymentOutcome:
     payment_method_id: str | None = None
     raw: dict[str, Any] = field(default_factory=dict)
     resume_allowed: bool = False
+    next_action: dict[str, Any] | None = None
 
     @property
     def declined(self) -> bool:

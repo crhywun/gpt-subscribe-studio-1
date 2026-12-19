@@ -5,6 +5,7 @@ All identifiers, cards, workspaces and secrets below are invented test values.
 """
 import base64
 import json
+import uuid
 from copy import deepcopy
 from decimal import Decimal
 from types import SimpleNamespace
@@ -309,7 +310,10 @@ class Scenario:
                     "selected_payment_method_type": "card"}
                 if engine.amount_minor > 0:
                     expected["save_payment_method_for_reuse"] = True
-                assert json_body == expected
+                body = dict(json_body)
+                attempt = body.pop("checkout_attempt_id", "")
+                assert uuid.UUID(attempt).version == 4
+                assert body == expected
                 if scenario.after_app:
                     scenario.after_app(scenario)
                 if scenario.fail == "app":

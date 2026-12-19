@@ -787,8 +787,10 @@ class ProtocolPayOut(BaseModel):
 )
 async def pay_order_protocol(order_id: str, payload: ProtocolPayRequest, background_tasks: BackgroundTasks) -> ProtocolPayOut | Response:
     order = store.get_order(order_id)
+    # Plus 与 Pro 三档共用同一条 oaics_ 协议；Team 走同一入口。
     shared_protocol = order is not None and (order.plan is Plan.TEAM or (
-        order.plan is Plan.PLUS and store.view(order_id).checkout_flow == "protocol"
+        order.plan in {Plan.PLUS, Plan.PRO_LITE, Plan.PRO, Plan.PRO_MAX}
+        and store.view(order_id).checkout_flow == "protocol"
         and payload.card is not None and not (payload.payment_method_id or "").strip()))
     if shared_protocol:
         if store.view(order_id).checkout_flow != "protocol":

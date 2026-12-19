@@ -112,7 +112,7 @@ def _run(secrets, context, spec, *, card=None, billing=None, read_only=False):
 
 def _protocol_order(order_id: str):
     order = store.get_order(order_id)
-    if order is None or order.plan not in {Plan.PLUS, Plan.TEAM}:
+    if order is None or order.plan not in {Plan.PLUS, Plan.PRO_LITE, Plan.PRO, Plan.PRO_MAX, Plan.TEAM}:
         raise HTTPException(404, "协议订单不存在")
     if order.plan is Plan.TEAM and store.view(order_id).checkout_flow != "protocol":
         raise HTTPException(409, "此 Team 订单由账单连接器处理，请查询原订单")

@@ -17,6 +17,7 @@ settlement and interrupted-request recovery retain their separate contracts.
 """
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import math
@@ -38,6 +39,8 @@ from gss_core.chatgpt import (
     STRIPE_API_VERSION,
     STRIPE_BASE,
     ChatGPTClient,
+    _PLAN_NAME,
+    _PLAN_TYPE,
     _json,
     payment_intent_from_confirm,
     public_checkout_id,
@@ -78,6 +81,15 @@ _ATTRIBUTION = {
 _ADDITIONAL_ELEMENTS = ["expressCheckout", "payment", "linkSignup", "address"]
 _LINK_DETAIL_TYPES = ["CARD", "BANK_ACCOUNT", "KLARNA", "BALANCE", "PIX", "CRYPTO",
                       "SEPA_BANK_ACCOUNT", "UPI"]
+#: Plus 与三档 Pro 共用同一条 oaics_ 自定义收银台、CToken 与 Intent 确认链
+#: （2026-12-18 chatgptpromax 抓包：confirm_return_url plan_type=promax，同一套 confirm/intent）。
+PLUS_FAMILY = frozenset({"plus", "pro_lite", "pro", "pro_max"})
+_SUBSCRIPTION_PLANS = {
+    "plus": frozenset({"plus", "chatgptplusplan"}),
+    "pro_lite": frozenset({"pro_lite", "prolite", "chatgptprolite"}),
+    "pro": frozenset({"pro", "chatgptpro", "chatgptproplan"}),
+    "pro_max": frozenset({"pro_max", "promax", "chatgptpromax"}),
+}
 
 
 def _env_flag(name: str, default: bool) -> bool:
@@ -529,7 +541,7 @@ class PlusHarProtocol:
     # ── 1. checkout create / read ──────────────────────────────────
     def _create_checkout(self) -> Dict[str, Any]:
         body: Dict[str, Any] = {
-            "plan_name": "chatgptplusplan" if self.plan == "plus" else f"chatgpt{self.plan}plan",
+            "plan_name": _PLAN_NAME.get(self.plan, f"chatgpt{self.plan}plan"),
             "checkout_source": "chatgpt_web_merged",
             "entry_point": "all_plans_pricing_modal",
             "billing_details": {"country": self.country, "currency": self.currency},
@@ -561,6 +573,10 @@ class PlusHarProtocol:
         self.confirm_return_url = str(payload.get("confirm_return_url") or self.confirm_return_url)
         self.raw["create"] = payload
         return payload
+
+    def _plus_family(self) -> bool:
+        """Plus 与 Pro 三档共用同一条支付契约；Go 与 Team 不在此列。"""
+        return str(self.plan).lower() in PLUS_FAMILY
 
     def _plus_payment_binding(self) -> Dict[str, Any]:
         return {"plan": self.plan, "checkout_id": self.checkout_id, "publishable_key": self.publishable_key,
@@ -595,7 +611,7 @@ class PlusHarProtocol:
         parts = urlsplit(value)
         query = parse_qs(parts.query)
         expected = {"stripe_session_id": self.checkout_id,
-                    "processor_entity": self.processor, "plan_type": "plus"}
+                    "processor_entity": self.processor, "plan_type": _PLAN_TYPE.get(self.plan, "plus")}
         if (parts.scheme != "https" or parts.netloc != "chatgpt.com" or parts.path != "/checkout/verify"
                 or any(query.get(key) != [value] for key, value in expected.items())):
             raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Plus 支付返回地址与原结账不匹配")
@@ -603,7 +619,7 @@ class PlusHarProtocol:
     def _validate_plus_checkout(self, payload: Dict[str, Any], *, check_amount: bool = False,
                                 require_quote: bool = True) -> None:
         """Bind Plus responses to this order before accepting a quote or success."""
-        if self.plan != "plus":
+        if not self._plus_family():
             return
         if payload.get("checkout_session_id") != self.checkout_id:
             raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Plus 返回的结账会话与原订单不匹配")
@@ -692,7 +708,7 @@ class PlusHarProtocol:
         self._validate_plus_payment_references(intent)
 
     def _recover_plus_intent(self, page: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        if self.plan != "plus" or self.intent_id or not self._operations.get("app_confirmation_started"):
+        if not self._plus_family() or self.intent_id or not self._operations.get("app_confirmation_started"):
             return None
         intent_id, secret, return_url = payment_intent_from_confirm(page)
         if not intent_id:
@@ -713,7 +729,7 @@ class PlusHarProtocol:
         return intent
 
     def _load_plus_payment_methods(self, page: Dict[str, Any]) -> None:
-        if self.plan != "plus" or "payment_method_types" not in page:
+        if not self._plus_family() or "payment_method_types" not in page:
             return
         methods = page["payment_method_types"]
         if (not isinstance(methods, list) or "card" not in methods
@@ -785,7 +801,7 @@ class PlusHarProtocol:
             "browser_timezone": self.device.timezone,
             "type": "deferred_intent",
         }
-        methods = self.payment_method_types if self.plan == "plus" else ["card", "link"]
+        methods = self.payment_method_types if self._plus_family() else ["card", "link"]
         for index, method in enumerate(methods):
             params[f"deferred_intent[payment_method_types][{index}]"] = method
         if self.cuss_secret:
@@ -1135,10 +1151,10 @@ class PlusHarProtocol:
 
     def _confirmation_token(self) -> str:
         if self.ctoken:
-            if self.plan == "plus":
+            if self._plus_family():
                 self._check_plus_token_binding()
             return self.ctoken
-        if self.plan == "plus":
+        if self._plus_family():
             if (not self.amount_verified or self.expected_amount_minor != self.amount_minor
                     or not self.customer_id.startswith("cus_")):
                 raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Plus CToken 报价或 Customer 尚未核实")
@@ -1160,7 +1176,7 @@ class PlusHarProtocol:
         self.raw["ctoken"] = payload
         token = str(payload.get("id") or "")
         status = int(getattr(response, "status_code", 0) or 0)
-        if self.plan == "plus":
+        if self._plus_family():
             self._validate_plus_payment_references(payload)
         if status >= 400 or not token.startswith("ctoken_"):
             error = payload.get("error") if isinstance(payload.get("error"), dict) else {}
@@ -1181,13 +1197,26 @@ class PlusHarProtocol:
         return token
 
     # ── 5. confirm ─────────────────────────────────────────────────
+    def _checkout_attempt_id(self) -> str:
+        """One confirm submission gets one fresh uuid4 (`crypto.randomUUID()` in the page).
+
+        2026-12-18 captures (Team 7712, Pro Max 6734) carry `checkout_attempt_id` in
+        the confirm body; the older 2026-11-30 / 12-03 Plus captures do not.  The page
+        mints it at submit time; a lost response is still this same attempt (no resend).
+        """
+        attempt = str(uuid.uuid4())
+        self._operations["checkout_attempt_id"] = attempt
+        return attempt
+
     def _confirm_body(self) -> Dict[str, Any]:
         """checkout/confirm 请求体。
 
         2026-11-14 HAR：应付为 0 时上游只发 3 个字段（没有 save 标志），
         返回 setup_intent；非零结账才带 save_payment_method_for_reuse。
+        2026-12-18 抓包：每次提交带新的 checkout_attempt_id（UUIDv4）。
         """
-        body: Dict[str, Any] = {"checkout_session_id": self.checkout_id}
+        body: Dict[str, Any] = {"checkout_session_id": self.checkout_id,
+                                "checkout_attempt_id": self._checkout_attempt_id()}
         if self.amount_minor and self.amount_minor > 0:
             body["save_payment_method_for_reuse"] = True
         body["confirm_token"] = self.ctoken
@@ -1195,7 +1224,7 @@ class PlusHarProtocol:
         return body
 
     def _app_confirm(self) -> Dict[str, Any]:
-        if self.plan == "plus":
+        if self._plus_family():
             self._check_plus_token_binding()
             self._same_plus_payment_quote(self._read_checkout())
         body = self._confirm_body()
@@ -1219,7 +1248,7 @@ class PlusHarProtocol:
             message = redact_sensitive(str(payload.get("message") or f"confirm HTTP {status}"))[:200]
             raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, message)
         intent_id, secret, return_url = payment_intent_from_confirm(payload)
-        if self.plan == "plus" and (intent_id or payload.get("status") == "success"):
+        if self._plus_family() and (intent_id or payload.get("status") == "success"):
             expected_type = "payment_intent" if self.amount_minor else "setup_intent"
             if payload.get("status") != "success" or payload.get("type") != expected_type:
                 raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "Plus 商户确认 Intent 类型与原报价不匹配")
@@ -1242,7 +1271,7 @@ class PlusHarProtocol:
         parts = urlsplit(value)
         if parts.scheme != "https" or parts.hostname != "chatgpt.com":
             raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "未取得可信的支付返回地址")
-        if self.plan == "plus":
+        if self._plus_family():
             self._validate_plus_return(value)
         if "source=" not in value:
             value += ("&" if "?" in value else "?") + "source=chatgpt_web_merged"
@@ -1251,7 +1280,7 @@ class PlusHarProtocol:
     def _intent_confirm(self) -> Dict[str, Any]:
         if not self.intent_id or not self.intent_secret:
             return {}
-        if self.plan == "plus":
+        if self._plus_family():
             self._check_plus_token_binding(required=False)
             page = self._read_checkout()
             intent = self.client.retrieve_stripe_intent(intent_id=self.intent_id,
@@ -1288,7 +1317,7 @@ class PlusHarProtocol:
                 payload = response.json() or {}
             except Exception:  # noqa: BLE001
                 payload = {}
-        if self.plan == "plus":
+        if self._plus_family():
             if payload.get("id"):
                 self._validate_plus_intent(payload)
             else:
@@ -1302,7 +1331,104 @@ class PlusHarProtocol:
         self.raw["intent"] = payload
         if int(getattr(response, "status_code", 0) or 0) >= 400:
             self.last_error = _stripe_error(payload)
+        if self._plus_family() and not self.read_only and not self.last_error:
+            self._three_ds()
         return payload
+
+    # ── 5b. 3-D Secure 2（cookie 抓包 2026-12-18 chatgptpromax）────
+    def _three_ds_form(self, sdk: Dict[str, Any], *, started_ms: int, completed_ms: int) -> Dict[str, Any]:
+        """Build the /v1/3ds2/authenticate form from this order's device identity."""
+        server_transaction_id = str(sdk.get("server_transaction_id") or "")
+        fingerprint = json.dumps({"threeDSServerTransID": server_transaction_id}, separators=(",", ":"))
+        browser = {
+            "fingerprintAttempted": True,
+            "fingerprintData": base64.b64encode(fingerprint.encode()).decode(),
+            "challengeWindowSize": None,
+            "threeDSCompInd": "Y",
+            "browserJavaEnabled": False,
+            "browserJavascriptEnabled": True,
+            "browserLanguage": self.device.locale,
+            "browserColorDepth": str(self.device.color_depth),
+            "browserScreenHeight": str(self.device.screen_h),
+            "browserScreenWidth": str(self.device.screen_w),
+            # Date.getTimezoneOffset() sign: east of UTC is negative (Tokyo = -540).
+            "browserTZ": str(-int(self.device.timezone_offset_min)),
+            "browserUserAgent": self.device.ua,
+        }
+        execution = json.dumps({"fingerprintOutcome": "captured",
+            "fingerprintCompletedAt": completed_ms, "fingerprintTimeout": 10,
+            "fingerprintStartedAt": started_ms}, separators=(",", ":"))
+        return {
+            "source": str(sdk.get("three_d_secure_2_source") or ""),
+            "browser": json.dumps(browser, separators=(",", ":")),
+            "frontend_execution": base64.b64encode(execution.encode()).decode(),
+            "one_click_authn_device_support[hosted]": "false",
+            "one_click_authn_device_support[same_origin_frame]": "false",
+            "one_click_authn_device_support[spc_eligible]": "true",
+            "one_click_authn_device_support[webauthn_eligible]": "true",
+            "one_click_authn_device_support[publickey_credentials_get_allowed]": "true",
+            "key": self.publishable_key,
+            "_stripe_version": STRIPE_API_VERSION,
+        }
+
+    def _three_ds(self) -> Optional[PaymentOutcome]:
+        """Answer a requires_action/use_stripe_sdk 3DS2 step once, then re-read the Intent.
+
+        Frictionless pass (transStatus Y, no challenge) continues to `_settle`.
+        A mandated challenge stores its acsURL for the outcome and stops.
+        A lost response is never re-sent; a later read sees the server state.
+        """
+        intent = self.raw.get("intent") if isinstance(self.raw.get("intent"), dict) else {}
+        action = intent.get("next_action") if isinstance(intent.get("next_action"), dict) else {}
+        sdk = action.get("use_stripe_sdk") if isinstance(action.get("use_stripe_sdk"), dict) else {}
+        if (str(intent.get("status") or "") != "requires_action"
+                or str(action.get("type") or "") != "use_stripe_sdk" or not sdk):
+            return None
+        if not self._begin_write("stripe_3ds_started"):
+            return None
+        now_ms = int(time.time() * 1000)
+        started_ms = int(self._operations.get("stripe_3ds_started_at") or (now_ms - 5000))
+        self._operations["stripe_3ds_started_at"] = started_ms
+        form = self._three_ds_form(sdk, started_ms=started_ms, completed_ms=now_ms)
+        try:
+            response = self._stripe_session().post(
+                f"{STRIPE_BASE}/v1/3ds2/authenticate", content=urlencode(form), timeout=self.timeout)
+            payload: Dict[str, Any] = {}
+            if getattr(response, "content", b""):
+                try:
+                    payload = response.json() or {}
+                except Exception:  # noqa: BLE001
+                    payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+        except Exception as exc:  # noqa: BLE001
+            logger.info("plus_har_3ds_transport_error err=%s", type(exc).__name__)
+            return None
+        self.raw["three_ds"] = payload
+        ares = payload.get("ares") if isinstance(payload.get("ares"), dict) else {}
+        result = {"state": str(payload.get("state") or ""),
+                  "trans_status": str(ares.get("transStatus") or ""),
+                  "challenge_mandated": str(ares.get("acsChallengeMandated") or ""),
+                  "acs_url": str(ares.get("acsURL") or payload.get("fallback_redirect_url") or "")}
+        self._operations["stripe_3ds_result"] = result
+        self._checkpoint()
+        logger.info("plus_har_3ds state=%s trans=%s challenge=%s",
+                    result["state"], result["trans_status"], result["challenge_mandated"])
+        if result["challenge_mandated"] == "Y" or result["trans_status"] in {"C", "R", "U"}:
+            self._operations["stripe_3ds_challenge"] = result
+            return PaymentOutcome(state="challenge_required", intent_status="requires_action",
+                message="3DS 要求发卡行挑战，纯协议停在挑战页",
+                next_action={"type": "three_ds_challenge", "url": result["acs_url"]})
+        # Frictionless passed (or declined): re-read the Intent so _settle classifies it.
+        try:
+            fresh = self.client.retrieve_stripe_intent(intent_id=self.intent_id,
+                client_secret=self.intent_secret, publishable_key=self.publishable_key)
+        except Exception:  # noqa: BLE001
+            fresh = None
+        if isinstance(fresh, dict) and fresh.get("id") == self.intent_id:
+            self._validate_plus_intent(fresh)
+            self.raw["intent"] = fresh
+        return None
 
     # ── 6. settle ──────────────────────────────────────────────────
     def _subscription_active(self) -> bool:
@@ -1315,7 +1441,8 @@ class PlusHarProtocol:
         active = payload.get("is_active") is True or entitlement.get("has_active_subscription") is True
         if payload.get("is_active") is False or entitlement.get("has_active_subscription") is False:
             active = False
-        return (plan in {"plus", "chatgptplusplan"} and active
+        accepted = _SUBSCRIPTION_PLANS.get(str(self.plan).lower(), _SUBSCRIPTION_PLANS["plus"])
+        return (plan in accepted and active
                 and payload.get("is_delinquent") is not True and entitlement.get("is_delinquent") is not True)
 
     def _ack_checkout(self) -> bool:
@@ -1366,12 +1493,12 @@ class PlusHarProtocol:
             pi_obj = error["setup_intent"]
         if pi_obj:
             intent_status = str(pi_obj.get("status") or intent_status)
-        if self.plan == "plus":
+        if self._plus_family():
             self._validate_plus_payment_references(intent_payload)
         # HAR #332 reads the original checkout even after a verified decline.
         # A failed or conflicting status read must not erase that Stripe result.
         page: Dict[str, Any] = {}
-        if self.plan == "plus" or not (error or self.last_error):
+        if self._plus_family() or not (error or self.last_error):
             try:
                 page = self._read_checkout()
             except Exception:  # noqa: BLE001
@@ -1414,7 +1541,7 @@ class PlusHarProtocol:
         payment_status = str(page.get("payment_status") or "")
         if (status == "complete" and payment_status in {"paid", "no_payment_required"}
                 and (payment_status != "no_payment_required" or self.amount_minor == 0)):
-            if self.plan == "plus" and self.intent_id:
+            if self._plus_family() and self.intent_id:
                 settled = self.client.retrieve_stripe_intent(intent_id=self.intent_id,
                     client_secret=self.intent_secret, publishable_key=self.publishable_key)
                 if not isinstance(settled, dict):
@@ -1454,7 +1581,12 @@ class PlusHarProtocol:
         if intent_status == "requires_action":
             out.state = "challenge_required"
             out.intent_status = intent_status
-            out.message = "Stripe 要求继续验证，纯协议停在 requires_action"
+            challenge = self._operations.get("stripe_3ds_challenge")
+            if isinstance(challenge, dict) and challenge.get("acs_url"):
+                out.next_action = {"type": "three_ds_challenge", "url": challenge["acs_url"]}
+                out.message = "3DS 要求发卡行挑战，纯协议停在挑战页"
+            else:
+                out.message = "Stripe 要求继续验证，纯协议停在 requires_action"
             return out
         out.state = "unknown"
         out.intent_status = intent_status or None
@@ -1491,7 +1623,7 @@ class PlusHarProtocol:
             return PaymentOutcome(**{key: terminal[key] for key in fields if key in terminal})
         if not self.checkout_url and not self.checkout_id:
             raise DomainError(ErrorCode.CHECKOUT_UPSTREAM_ERROR, "缺少结账会话")
-        if self.plan == "plus":
+        if self._plus_family():
             self._check_plus_token_binding(required=False)
         self._prepare()
         if not self.read_only:
@@ -1681,7 +1813,7 @@ class PlusHarProtocol:
             out.message = "原结账已完成" if out.state == "paid" else "付款已确认，等待订阅生效"
             return out
         if self.stage == "payment" and not self.intent_id and page.get("checkout_session_id") == self.checkout_id:
-            if self.plan == "plus":
+            if self._plus_family():
                 self._recover_plus_intent(page)
             else:
                 intent_id, secret, return_url = payment_intent_from_confirm(page)
@@ -1702,7 +1834,7 @@ class PlusHarProtocol:
                 out.intent_status = self._operations.get("har_intent_status")
                 out.message = "原 Intent 状态暂未核实，请继续查询原订单"
                 return out
-            if self.plan == "plus":
+            if self._plus_family():
                 self._validate_plus_intent(intent)
             self.raw["intent"] = intent
             state = str(intent.get("status") or "")
@@ -1714,6 +1846,9 @@ class PlusHarProtocol:
                 out.message = "付款已确认，等待结账状态更新" if state == "succeeded" else "原付款正在处理中"
             elif state == "requires_action":
                 out.state = "challenge_required"
+                challenge = self._operations.get("stripe_3ds_challenge")
+                if isinstance(challenge, dict) and challenge.get("acs_url"):
+                    out.next_action = {"type": "three_ds_challenge", "url": challenge["acs_url"]}
                 out.message = "原付款仍需继续验证，请查询原订单状态"
             elif state in {"requires_payment_method", "requires_confirmation", "canceled", "cancelled"}:
                 error = _stripe_error(intent)
@@ -1837,6 +1972,8 @@ def outcome_from_payment(result: PaymentOutcome, *, stage: str = "payment") -> D
         payload["payment_method_id"] = result.payment_method_id
     if result.resume_allowed:
         payload["resume_allowed"] = True
+    if result.next_action:
+        payload["next_action"] = result.next_action
     return payload
 
 
