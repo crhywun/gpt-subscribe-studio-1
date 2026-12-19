@@ -1,8 +1,8 @@
 # 直卡支付协议
 
-ChatGPT **Plus** 协议付款：服务端复放网页结账流程，把授权请求送到发卡行。
+ChatGPT **Plus / Pro** 协议付款：服务端复放网页结账流程，把授权请求送到发卡行。
 
-> 只支持 Plus。Pro / Pro Lite / Pro Max / Go / Team 不在支持范围，代码里的相关实现仅作参考，需要自行改造并自测。
+> 支持 Plus 与 Pro 三档（`pro_lite` $100 / `pro` $200 / `pro_max` $500），四者共用同一条 `oaics_` 收银台协议。Go / Team 不在支持范围。
 
 ---
 
@@ -38,7 +38,7 @@ GSS_AUTH_FILE=./config/container-auth.json .venv/bin/python -m gss_api
 
 ### 求解服务（solver）
 
-Plus 付款时的 hCaptcha 由独立的求解服务处理，需与 API 一起启动。
+Plus / Pro 付款时的 hCaptcha 由独立的求解服务处理，需与 API 一起启动。
 
 ```bash
 # 默认端口 8197；需要浏览器参与时用 GSS_CHROME_PATHS 指向 Chrome 可执行文件
@@ -90,11 +90,16 @@ WantedBy=multi-user.target
 ## 支付流程
 
 ```
-导入 session → 建 Plus 结账（oaics_ custom）→ 换美国免税地址重算税费
-→ hCaptcha → CToken → 商户 confirm → Stripe Intent confirm → 核验订阅生效 → 交付
+导入 session → 建结账（oaics_ custom，plan=plus | pro_lite | pro | pro_max）→ 换美国免税地址重算税费
+→ hCaptcha → CToken → 商户 confirm → Stripe Intent confirm
+→（3DS frictionless）→ 核验订阅生效 → 交付
 ```
 
 金额与地址在付款前会再核一次；报价变化时返回 `pending`，确认后按新金额提交。
+
+- 提交商户确认时每次带一个新的 `checkout_attempt_id`（UUIDv4）。
+- Pro 三档的 `plan_type` 分别是 `prolite` / `pro` / `promax`；`/backend-api/subscriptions` 的 plan 判定同样按档位匹配。
+- Intent 确认返回 `requires_action` + `next_action.type=use_stripe_sdk` 时，发一次 `POST /v1/3ds2/authenticate`：frictionless（`transStatus=Y`）通过后回读 Intent 继续结案；`acsChallengeMandated=Y` 时停在 `challenge_required`，把 `acsURL` 放进 `next_action`。
 
 ---
 
@@ -103,8 +108,9 @@ WantedBy=multi-user.target
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | `POST` | `/login` | 口令换 cookie，需带 `Origin` |
-| `POST` | `/api/orders` | 建单：`plan=plus`、`billing_country`、`session` |
-| `POST` | `/api/orders/{id}/pay-protocol` | 付款：`card`、`billing`、`expected_amount`、`expected_currency` |
+| `POST` | `/api/orders` | 建单：`plan=plus \| pro_lite \| pro \| pro_max`、`billing_country`、`session` 或 `session_login_id` |
+| `POST` | `/api/orders/{id}/bind-and-pay-protocol` | 协议付款：`card`、`billing`、`expected_amount`、`expected_currency` |
+| `POST` | `/api/orders/{id}/pay-protocol` | 兼容入口（落到同一协议流程） |
 | `GET` | `/api/orders/{id}` | 查订单状态 |
 
 ---
