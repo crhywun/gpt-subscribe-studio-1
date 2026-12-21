@@ -72,6 +72,15 @@ _LIST_PRICE = {
 }
 
 
+def _team_protocol_on() -> bool:
+    try:
+        from gss_core.team_payment_protocol import team_protocol_enabled
+        return team_protocol_enabled()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+
 class CheckoutAdapterBase:
     def capabilities(self) -> AdapterCapabilities:
         return AdapterCapabilities(
@@ -228,7 +237,9 @@ class UpstreamCheckoutAdapter(CheckoutAdapterBase):
                 price_interval=req.price_interval,
                 # One address for the tax quote and for every later request on
                 # this order; a second random address would change the total.
-                billing=address_for(req.billing_country),
+                # Team 独立协议：12-18 抓包用 US 免税州地址一次到最终价。
+                billing=(address_for("US") if req.plan is Plan.TEAM and _team_protocol_on()
+                         else address_for(req.billing_country)),
             )
         finally:
             client.close()

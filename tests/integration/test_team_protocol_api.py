@@ -39,7 +39,8 @@ def native(monkeypatch):
     monkeypatch.setenv("GSS_TELEMETRY_MODE", "off")
     monkeypatch.delenv("GSS_TEAM_BILLING_URL", raising=False)
     monkeypatch.delenv("GSS_TEAM_BILLING_TOKEN", raising=False)
-    state = {"creates": [], "runs": [], "writes": 0, "closed": 0, "result": "pending", "active": False}
+    state = {"creates": [], "runs": [], "billings": [], "writes": 0, "closed": 0,
+             "result": "pending", "active": False}
 
     async def create_checkout(**kwargs):
         state["creates"].append(kwargs)
@@ -79,6 +80,8 @@ def native(monkeypatch):
 
     def run(client, context, spec, *, card=None, billing=None, read_only=False):
         state["runs"].append({"spec": copy.deepcopy(spec), "read_only": read_only})
+        if billing is not None:
+            state["billings"].append(dict(billing))
         assert spec["plan"] == "team" and spec["account_id"] == "purchaser_fixture"
         assert spec["checkout_id"] == CHECKOUT
         assert spec["team_terms"] == spec["team_context"]["terms"]
@@ -262,3 +265,21 @@ def test_card_fields_do_not_persist_in_order_or_vault(native):
     for item in (vars(store.view(oid)), vars(vault.get(oid)), result.json()):
         serialized = json.dumps(item, default=str)
         assert PAY["card"]["number"] not in serialized and '"cvc"' not in serialized
+
+
+def test_team_payment_reuses_create_billing_and_ignores_payload_billing(native, monkeypatch):
+    monkeypatch.setenv("GSS_TEAM_PROTOCOL", "independent")
+    api, state = native
+    oid = create(api).json()["id"]
+    no_billing = {k: v for k, v in PAY.items() if k != "billing"}
+    assert api.post(f"/api/orders/{oid}/bind-and-pay-protocol", json=no_billing).status_code == 200
+    assert state["billings"][-1] == PAY["billing"]
+    other = {**PAY["billing"], "name": "Other Holder", "line1": "999 Other St", "city": "Salem"}
+    second = api.post("/api/orders", headers={"Idempotency-Key": "native-team-fixture-2"},
+                      json={"plan": "team", **TERMS, "promo_code": "FIXTURE-PROMO", "session": SESSION})
+    assert second.status_code == 201
+    oid2 = second.json()["id"]
+    assert api.post(f"/api/orders/{oid2}/bind-and-pay-protocol",
+                    json={**PAY, "billing": other}).status_code == 200
+    assert state["billings"][-1] == PAY["billing"]
+    assert store.view(oid2).billing == PAY["billing"]

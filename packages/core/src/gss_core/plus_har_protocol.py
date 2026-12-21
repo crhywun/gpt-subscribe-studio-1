@@ -1998,6 +1998,9 @@ def run_har_context(
     team_binding = None
     engine_type = PlusHarProtocol
     if spec.get("plan") == "team" or context.get("plan") == "team":
+        from gss_core.team_payment_protocol import run_team_payment, team_protocol_enabled
+        if team_protocol_enabled():
+            return run_team_payment(client, context, spec, card=card, billing=billing, read_only=read_only)
         from gss_core.team_har_protocol import TeamHarProtocol, bind_team_spec
         try:
             team_binding = bind_team_spec(context, spec)

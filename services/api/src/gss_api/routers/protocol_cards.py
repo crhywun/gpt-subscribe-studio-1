@@ -8,7 +8,7 @@ import json
 from decimal import Decimal, InvalidOperation
 from secrets import token_bytes
 from threading import Lock
-from typing import Literal
+from typing import Literal, Optional
 from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException
@@ -36,7 +36,8 @@ router = APIRouter(prefix="/api/orders", tags=["card-protocol"])
 
 class BindProtocolRequest(BaseModel):
     card: CardIn = Field(repr=False)
-    billing: BillingIn
+    # Team 直接沿用建单时的免税州 billing；其他套餐仍由调用方提供。
+    billing: Optional[BillingIn] = None
     expected_amount: str = Field(min_length=1, max_length=40)
     expected_currency: str = Field(min_length=3, max_length=3)
     attempt_id: UUID | None = None
@@ -251,7 +252,17 @@ async def bind_and_pay_protocol(order_id: str, payload: BindProtocolRequest, bac
             raise HTTPException(409, "尚未读到可确认的订单金额")
         if not amount.is_finite() or amount < 0 or amount != current_amount or payload.expected_currency.upper() != str(view.currency or "").upper():
             raise HTTPException(409, "订单报价已改变，请重新确认当前金额")
-        billing = {key: value.strip() for key, value in payload.billing.model_dump().items()}
+        from gss_core.team_payment_protocol import team_protocol_enabled
+        stored_billing = dict(view.billing or {}) or dict(getattr(secrets, "billing", None) or {})
+        if (order.plan is Plan.TEAM and team_protocol_enabled()
+                and str(stored_billing.get("country") or "").strip()):
+            # 独立 Team 协议：付款直接用建单 taxes 的那份 US 免税州地址（name 随机也照用）。
+            billing = {key: str(stored_billing.get(key) or "").strip()
+                       for key in ("email", "name", "line1", "city", "state", "postal_code", "country")}
+        elif payload.billing is not None:
+            billing = {key: value.strip() for key, value in payload.billing.model_dump().items()}
+        else:
+            raise HTTPException(400, "协议付款需要 card 与 billing")
         billing["country"] = billing["country"].upper()
         order, secrets, view, context = _context(order_id, start=True)
         card = payload.card.model_dump()
